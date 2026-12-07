@@ -6,6 +6,7 @@ Estas decisiones aplican a todos los diagramas. Si alguna cambia, se actualiza a
 
 | Tema | Decisión |
 |---|---|
+| Capas | `router → service → db_service → repository`. Solo el `db_service` llama a los repositorios y abre la transacción. Los services tienen la lógica de negocio y nunca tocan repositorios. Un test (`tests/api/test_layer_boundaries.py`) lo hace cumplir |
 | Ejecución | Todo local con `docker compose up`: API (FastAPI), worker, Supabase local y Redis. Sin Cloudflare ni Vercel en el MVP |
 | Cola de jobs | `arq` (Python sobre Redis). Un solo tipo de job: `process_conversation` |
 | Contrato del job | `{ conversationId, customerId, upToSeq, traceId }` con `job_id = conv-{conversationId}-{seq}` (arq ignora duplicados con el mismo id) |
@@ -26,6 +27,7 @@ sequenceDiagram
     participant Auth as auth_guard.py
     participant RL as rate_limiter.py (Redis)
     participant AttSvc as attachment_service.py
+    participant AttDb as attachment_db_service.py
     participant Att as AttachmentRepository
     participant DB as Supabase DB
     participant ST as Supabase Storage (bucket privado)
@@ -51,7 +53,8 @@ sequenceDiagram
     end
 
     Ctrl->>AttSvc: createUpload(customerId, contentType, sizeBytes)
-    AttSvc->>Att: createPending(customerId, path)
+    AttSvc->>AttDb: createPendingAttachment(customerId, path)
+    AttDb->>Att: createPending(customerId, path)
     Att->>DB: INSERT agent.attachments(id, customer_id, path, status = PENDING_UPLOAD)
     Note over AttSvc,DB: path = customer_id/uuid, lo decide el backend, nunca el cliente
     AttSvc->>ST: createSignedUploadUrl(path)
@@ -70,6 +73,7 @@ sequenceDiagram
     participant Auth as auth_guard.py
     participant RL as rate_limiter.py (Redis)
     participant Svc as chat_service.py
+    participant ChatDb as chat_db_service.py
     participant Msg as MessageRepository
     participant Conv as ConversationRepository
     participant Att as AttachmentRepository
@@ -101,7 +105,8 @@ sequenceDiagram
 
     Ctrl->>Svc: receiveMessage({ customerId, clientMessageId, text, attachmentId, traceId })
 
-    Svc->>Msg: findByClientId(customerId, clientMessageId)
+    Svc->>ChatDb: findMessageByClientId(customerId, clientMessageId)
+    ChatDb->>Msg: findByClientId(customerId, clientMessageId)
     break Ya existe (el cliente reintentó)
         Svc-->>Ctrl: respuesta original
         Ctrl-->>Cliente: 202 con el mismo cuerpo de la primera vez
@@ -110,7 +115,8 @@ sequenceDiagram
     Svc->>Svc: Normaliza texto (NFKC), marca has_hidden_chars, guarda original y normalizado
 
     opt Trae attachment_id
-        Svc->>Att: findUsable(attachmentId, customerId)
+        Svc->>ChatDb: findUsableAttachment(attachmentId, customerId)
+        ChatDb->>Att: findUsable(attachmentId, customerId)
         Att->>DB: SELECT agent.attachments WHERE id AND customer_id AND status = PENDING_UPLOAD
         Svc->>ST: Verifica que el objeto exista en el path registrado
         break No es del cliente, ya se usó o no se subió
@@ -118,9 +124,10 @@ sequenceDiagram
         end
     end
 
+    Svc->>ChatDb: saveIncomingMessage(customerId, clientMessageId, texto, attachmentId)
     rect rgba(120, 120, 120, 0.12)
-        Note over Svc,DB: Una sola transacción
-        Svc->>Conv: getOrCreateOpen(customerId)
+        Note over ChatDb,DB: Una sola transacción, la abre chat_db_service
+        ChatDb->>Conv: getOrCreateOpen(customerId)
         Conv->>DB: SELECT agent.conversations WHERE customer_id AND status IN (active, escalated) FOR UPDATE
         opt Está active y sin actividad hace más de 30 min
             Conv->>DB: UPDATE status = abandoned
@@ -130,23 +137,24 @@ sequenceDiagram
             Note over Conv,DB: Un índice único parcial garantiza una sola abierta por cliente
         end
         Conv->>DB: UPDATE last_seq = last_seq + 1, last_activity_at = now() RETURNING last_seq
-        Conv-->>Svc: conversation(id, status, seq)
+        Conv-->>ChatDb: conversation(id, status, seq)
 
         opt Trae adjunto
-            Svc->>Att: claim(attachmentId, customerId)
+            ChatDb->>Att: claim(attachmentId, customerId)
             Att->>DB: UPDATE agent.attachments SET status = ATTACHED WHERE id AND customer_id AND status = PENDING_UPLOAD
             Note over Att,DB: 0 filas = otro request lo tomó primero, rollback y 422
         end
 
-        Svc->>Msg: insert(conversationId, seq, clientMessageId, texto, attachmentId, status)
-        Note over Svc,Msg: status = FORWARDED si la conversación está escalated, RECEIVED si no
+        ChatDb->>Msg: insert(conversationId, seq, clientMessageId, texto, attachmentId, status)
+        Note over ChatDb,Msg: status = FORWARDED si la conversación está escalated, RECEIVED si no
         Msg->>DB: INSERT agent.messages ON CONFLICT (customer_id, client_message_id) DO NOTHING
         Note over Msg,DB: Sin fila = reintento concurrente, rollback y se responde como duplicado
 
         opt conversation.status = escalated
-            Svc->>Evt: record(FORWARDED_TO_HUMAN, messageId)
+            ChatDb->>Evt: record(FORWARDED_TO_HUMAN, messageId)
         end
     end
+    ChatDb-->>Svc: { conversation, messageId, seq }
 
     alt conversation.status = escalated
         Note over DB: La bandeja humana lo recibe por postgres_changes en agent.events
@@ -166,6 +174,8 @@ sequenceDiagram
     participant RT as Supabase Realtime
     participant Ctrl as chat_router.py
     participant Auth as auth_guard.py
+    participant Svc as chat_service.py
+    participant ChatDb as chat_db_service.py
     participant Msg as MessageRepository
     participant DB as Supabase DB
 
@@ -181,7 +191,9 @@ sequenceDiagram
     end
     Auth-->>Ctrl: customer_id = sub
 
-    Ctrl->>Msg: listAfter(conversationId, customerId, afterSeq)
+    Ctrl->>Svc: listMessages(conversationId, customerId, afterSeq)
+    Svc->>ChatDb: listMessagesAfter(conversationId, customerId, afterSeq)
+    ChatDb->>Msg: listAfter(conversationId, customerId, afterSeq)
     Msg->>DB: SELECT agent.messages JOIN conversations WHERE conversation_id AND customer_id AND seq > after_seq
     break La conversación no existe o no es del cliente
         Ctrl-->>Cliente: 404
@@ -198,6 +210,7 @@ sequenceDiagram
     participant Ctrl as chat_router.py
     participant Auth as auth_guard.py
     participant EscSvc as escalation_service.py
+    participant EscDb as escalation_db_service.py
     participant Conv as ConversationRepository
     participant Evt as EventRepository
     participant DB as Supabase DB
@@ -213,9 +226,10 @@ sequenceDiagram
 
     Ctrl->>EscSvc: escalateByCustomer(conversationId, customerId)
 
+    EscSvc->>EscDb: escalateConversation(conversationId, customerId, summary)
     rect rgba(120, 120, 120, 0.12)
-        Note over EscSvc,DB: Una sola transacción
-        EscSvc->>Conv: lockOpenOwned(conversationId, customerId)
+        Note over EscDb,DB: Una sola transacción, la abre escalation_db_service
+        EscDb->>Conv: lockOpenOwned(conversationId, customerId)
         Conv->>DB: SELECT agent.conversations WHERE id AND customer_id AND status IN (active, escalated) FOR UPDATE
         break No existe, no es del cliente o ya cerró
             Ctrl-->>Cliente: 404
@@ -223,9 +237,9 @@ sequenceDiagram
         break Ya está escalated
             Ctrl-->>Cliente: 200 { status: ESCALATED }
         end
-        EscSvc->>Conv: markEscalated(conversationId)
+        EscDb->>Conv: markEscalated(conversationId)
         Conv->>DB: UPDATE agent.conversations SET status = escalated
-        EscSvc->>Evt: record(ESCALATED, { reason: CUSTOMER_REQUEST, summary })
+        EscDb->>Evt: record(ESCALATED, { reason: CUSTOMER_REQUEST, summary })
         Evt->>DB: INSERT agent.events
     end
 
