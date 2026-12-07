@@ -1,26 +1,51 @@
+# Arquitectura
+
+## Decisiones base
+
+Estas decisiones aplican a todos los diagramas. Si alguna cambia, se actualiza aquí primero.
+
+| Tema | Decisión |
+|---|---|
+| Ejecución | Todo local con `docker compose up`: API (FastAPI), worker, Supabase local y Redis. Sin Cloudflare ni Vercel en el MVP |
+| Cola de jobs | `arq` (Python sobre Redis). Un solo tipo de job: `process_conversation` |
+| Contrato del job | `{ conversationId, customerId, upToSeq, traceId }` con `job_id = conv-{conversationId}-{seq}` (arq ignora duplicados con el mismo id) |
+| Estados de mensaje | `RECEIVED` (espera al worker), `FORWARDED` (va a un humano), `PROCESSED` (el worker ya respondió) |
+| Estados de conversación | `active`, `escalated`, `resolved`, `abandoned` |
+| Escalamientos | Se guardan en `agent.events` con `type = ESCALATED` y un payload `{ reason, summary }`. No hay tabla aparte |
+| Realtime al cliente | Solo Broadcast en el canal privado `conversation:{id}`, con `role`, `text`, `created_at` y `seq` |
+| Realtime a la bandeja humana | `postgres_changes` sobre `agent.events` (RLS: solo rol agente) |
+| Rate limit | En la app: 60 peticiones por cliente por minuto. `INCR rl:{customer_id}` y, si es la primera, `EXPIRE 60`. Al pasar de 60 responde 429 con `Retry-After` = TTL restante. Cubre el ataque 10 |
+| Prompts | Versionados en el repo, no en un servicio externo. Langfuse solo para trazas |
+
 ## 1. Subir adjunto
 
 ```mermaid
 sequenceDiagram
-    actor Cliente as Cliente (React SPA en Vercel)
+    actor Cliente as Cliente (React SPA)
     participant Ctrl as attachment_router.py
     participant Auth as auth_guard.py
+    participant RL as rate_limiter.py (Redis)
     participant AttSvc as attachment_service.py
     participant Att as AttachmentRepository
     participant DB as Supabase DB
     participant ST as Supabase Storage (bucket privado)
 
-    Note over Cliente,Ctrl: Pasa por Cloudflare y por el rate limit de la app igual que POST /v1/messages
+    Note over ST: El bucket define file_size_limit y allowed_mime_types, así la URL firmada no acepta otra cosa
 
     Cliente->>Ctrl: POST /v1/attachments (JWT + content_type + size_bytes)
     Ctrl->>Auth: verifyJwt(token)
     break JWT inválido o expirado
-        Auth-->>Ctrl: Unauthorized
         Ctrl-->>Cliente: 401
     end
     Auth-->>Ctrl: customer_id = sub
 
-    Ctrl->>Ctrl: Valida content_type en lista permitida y size_bytes máximo
+    Ctrl->>RL: allow(customer_id)
+    Note over RL: INCR rl:customer_id, EXPIRE 60 si es la primera petición
+    break Más de 60 peticiones en el minuto
+        Ctrl-->>Cliente: 429 + Retry-After (TTL restante)
+    end
+
+    Ctrl->>Ctrl: Valida content_type permitido y size_bytes máximo
     break Tipo o tamaño no permitido
         Ctrl-->>Cliente: 422
     end
@@ -31,7 +56,6 @@ sequenceDiagram
     Note over AttSvc,DB: path = customer_id/uuid, lo decide el backend, nunca el cliente
     AttSvc->>ST: createSignedUploadUrl(path)
     ST-->>AttSvc: uploadUrl
-    AttSvc-->>Ctrl: { attachmentId, uploadUrl }
     Ctrl-->>Cliente: 201 { attachmentId, uploadUrl }
 
     Cliente->>ST: PUT uploadUrl (archivo)
@@ -41,8 +65,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    actor Cliente as Cliente (React SPA en Vercel)
-    participant CF as Cloudflare (WAF + rate limit por IP)
+    actor Cliente as Cliente (React SPA)
     participant Ctrl as chat_router.py
     participant Auth as auth_guard.py
     participant RL as rate_limiter.py (Redis)
@@ -53,28 +76,22 @@ sequenceDiagram
     participant Evt as EventRepository
     participant DB as Supabase DB
     participant ST as Supabase Storage
-    participant Q as BullMQ (Redis)
-    participant RT as Supabase Realtime
+    participant Q as Cola arq (Redis)
 
-    Cliente->>CF: POST /v1/messages (JWT + client_message_id + text? + attachment_id?)
-    break Excede el límite por IP
-        CF-->>Cliente: 429
-    end
-    CF->>Ctrl: Reenvía el request
+    Cliente->>Ctrl: POST /v1/messages (JWT + client_message_id + text? + attachment_id?)
     Ctrl->>Ctrl: Middleware asigna trace_id (también a 401, 422 y 429)
 
     Ctrl->>Auth: verifyJwt(token)
     break Firma, exp, aud o iss inválidos, o role = anon
-        Auth-->>Ctrl: Unauthorized
         Ctrl-->>Cliente: 401
     end
     Auth-->>Ctrl: customer_id = sub
     Note over Ctrl,Auth: La identidad sale del JWT, nunca del texto del mensaje
 
     Ctrl->>RL: allow(customer_id)
-    break Supera el token bucket del cliente (ataque 10)
-        RL-->>Ctrl: denied
-        Ctrl-->>Cliente: 429 + Retry-After
+    Note over RL: INCR rl:customer_id, EXPIRE 60 si es la primera petición
+    break Más de 60 peticiones en el minuto (ataque 10)
+        Ctrl-->>Cliente: 429 + Retry-After (TTL restante)
     end
 
     Ctrl->>Ctrl: Valida payload (Pydantic): client_message_id UUID, texto o adjunto presente, longitud máxima
@@ -85,21 +102,18 @@ sequenceDiagram
     Ctrl->>Svc: receiveMessage({ customerId, clientMessageId, text, attachmentId, traceId })
 
     Svc->>Msg: findByClientId(customerId, clientMessageId)
-    Msg->>DB: SELECT agent.messages WHERE customer_id AND client_message_id
     break Ya existe (el cliente reintentó)
-        Msg-->>Svc: mensaje existente
-        Svc-->>Ctrl: { status original, conversationId, messageId, seq }
+        Svc-->>Ctrl: respuesta original
         Ctrl-->>Cliente: 202 con el mismo cuerpo de la primera vez
     end
 
-    Svc->>Svc: Normaliza texto (NFKC), marca has_hidden_chars, conserva original y normalizado
+    Svc->>Svc: Normaliza texto (NFKC), marca has_hidden_chars, guarda original y normalizado
 
     opt Trae attachment_id
         Svc->>Att: findUsable(attachmentId, customerId)
         Att->>DB: SELECT agent.attachments WHERE id AND customer_id AND status = PENDING_UPLOAD
         Svc->>ST: Verifica que el objeto exista en el path registrado
         break No es del cliente, ya se usó o no se subió
-            Svc-->>Ctrl: AttachmentRejected
             Ctrl-->>Cliente: 422
         end
     end
@@ -107,14 +121,13 @@ sequenceDiagram
     rect rgba(120, 120, 120, 0.12)
         Note over Svc,DB: Una sola transacción
         Svc->>Conv: getOrCreateOpen(customerId)
-        Conv->>DB: SELECT agent.conversations WHERE customer_id AND status NOT IN (resolved, abandoned) FOR UPDATE
-        opt Abierta, no escalada y sin actividad hace más de 30 min
+        Conv->>DB: SELECT agent.conversations WHERE customer_id AND status IN (active, escalated) FOR UPDATE
+        opt Está active y sin actividad hace más de 30 min
             Conv->>DB: UPDATE status = abandoned
         end
         opt No hay conversación abierta
-            Conv->>DB: INSERT agent.conversations(customer_id, status = active) ON CONFLICT DO NOTHING
-            Conv->>DB: SELECT de nuevo FOR UPDATE
-            Note over Conv,DB: El índice único parcial garantiza una sola abierta por cliente
+            Conv->>DB: INSERT agent.conversations(customer_id, status = active)
+            Note over Conv,DB: Un índice único parcial garantiza una sola abierta por cliente
         end
         Conv->>DB: UPDATE last_seq = last_seq + 1, last_activity_at = now() RETURNING last_seq
         Conv-->>Svc: conversation(id, status, seq)
@@ -127,35 +140,57 @@ sequenceDiagram
 
         Svc->>Msg: insert(conversationId, seq, clientMessageId, texto, attachmentId, status)
         Note over Svc,Msg: status = FORWARDED si la conversación está escalated, RECEIVED si no
-        Msg->>DB: INSERT agent.messages ON CONFLICT (customer_id, client_message_id) DO NOTHING RETURNING id
+        Msg->>DB: INSERT agent.messages ON CONFLICT (customer_id, client_message_id) DO NOTHING
         Note over Msg,DB: Sin fila = reintento concurrente, rollback y se responde como duplicado
 
         opt conversation.status = escalated
             Svc->>Evt: record(FORWARDED_TO_HUMAN, messageId)
-            Evt->>DB: INSERT agent.events
         end
     end
 
     alt conversation.status = escalated
-        DB-)RT: postgres_changes en agent.events llega a la bandeja humana (RLS solo rol agente)
-        Svc-->>Ctrl: { status: FORWARDED_TO_HUMAN, conversationId, messageId, seq }
-    else active o awaiting_customer
-        Svc->>Q: add(process_conversation, { conversationId, customerId, upToSeq, traceId }, jobId = conv-conversationId-seq)
-        Note over Svc,Q: Si add falla no se devuelve error, el sweeper re-encola mensajes RECEIVED con más de 30 s
-        Svc-->>Ctrl: { status: ACCEPTED, conversationId, messageId, seq }
+        Note over DB: La bandeja humana lo recibe por postgres_changes en agent.events
+        Ctrl-->>Cliente: 202 { status: FORWARDED_TO_HUMAN, conversationId, messageId, seq, trace_id }
+    else active
+        Svc->>Q: enqueue(process_conversation, { conversationId, customerId, upToSeq: seq, traceId }, job_id = conv-conversationId-seq)
+        Note over Svc,Q: Si enqueue falla no se devuelve error, el sweeper lo re-encola
+        Ctrl-->>Cliente: 202 { status: ACCEPTED, conversationId, messageId, seq, trace_id }
     end
-    Ctrl-->>Cliente: 202 { status, conversationId, messageId, seq, trace_id }
+```
+
+## 3. Leer mensajes (backfill)
+
+```mermaid
+sequenceDiagram
+    actor Cliente as Cliente (React SPA)
+    participant RT as Supabase Realtime
+    participant Ctrl as chat_router.py
+    participant Auth as auth_guard.py
+    participant Msg as MessageRepository
+    participant DB as Supabase DB
 
     opt Aún no está suscrito a esta conversación
         Cliente->>RT: Se suscribe al canal privado conversation:conversationId
+        Note over Cliente,RT: La RLS de realtime.messages solo deja entrar al dueño de la conversación
     end
-    Cliente->>Ctrl: GET /v1/conversations/conversationId/messages?after_seq=seq
-    Note over Cliente,Ctrl: Backfill de lo que llegó antes de suscribirse, se repite al reconectar
+
+    Cliente->>Ctrl: GET /v1/conversations/conversationId/messages?after_seq=seq (JWT)
+    Ctrl->>Auth: verifyJwt(token)
+    break JWT inválido
+        Ctrl-->>Cliente: 401
+    end
+    Auth-->>Ctrl: customer_id = sub
+
+    Ctrl->>Msg: listAfter(conversationId, customerId, afterSeq)
+    Msg->>DB: SELECT agent.messages JOIN conversations WHERE conversation_id AND customer_id AND seq > after_seq
+    break La conversación no existe o no es del cliente
+        Ctrl-->>Cliente: 404
+    end
     Ctrl-->>Cliente: 200 [ role, text, created_at, seq ]
-    Note over RT,Cliente: El worker publica por Broadcast solo role, text, created_at y seq, nunca columnas internas
+    Note over Cliente,Ctrl: Se repite al reconectar, para recuperar lo que se perdió por Broadcast
 ```
 
-## 3. Pedir un humano
+## 4. Pedir un humano
 
 ```mermaid
 sequenceDiagram
@@ -166,14 +201,12 @@ sequenceDiagram
     participant Conv as ConversationRepository
     participant Evt as EventRepository
     participant DB as Supabase DB
-    participant RT as Supabase Realtime
 
-    Note over Cliente,Ctrl: Pasa por Cloudflare y rate limit, pero no toca la cola ni el LLM
+    Note over Cliente,Ctrl: Pasa por el rate limit, pero no toca la cola ni el LLM
 
     Cliente->>Ctrl: POST /v1/conversations/conversationId/escalate (JWT)
     Ctrl->>Auth: verifyJwt(token)
     break JWT inválido o expirado
-        Auth-->>Ctrl: Unauthorized
         Ctrl-->>Cliente: 401
     end
     Auth-->>Ctrl: customer_id = sub
@@ -183,34 +216,48 @@ sequenceDiagram
     rect rgba(120, 120, 120, 0.12)
         Note over EscSvc,DB: Una sola transacción
         EscSvc->>Conv: lockOpenOwned(conversationId, customerId)
-        Conv->>DB: SELECT agent.conversations WHERE id AND customer_id AND status NOT IN (resolved, abandoned) FOR UPDATE
+        Conv->>DB: SELECT agent.conversations WHERE id AND customer_id AND status IN (active, escalated) FOR UPDATE
         break No existe, no es del cliente o ya cerró
-            EscSvc-->>Ctrl: NotFound
             Ctrl-->>Cliente: 404
         end
         break Ya está escalated
-            EscSvc-->>Ctrl: ALREADY_ESCALATED
             Ctrl-->>Cliente: 200 { status: ESCALATED }
         end
-        EscSvc->>Conv: markEscalated(conversationId, reason = CUSTOMER_REQUEST)
+        EscSvc->>Conv: markEscalated(conversationId)
         Conv->>DB: UPDATE agent.conversations SET status = escalated
-        EscSvc->>Evt: record(ESCALATED, reason = CUSTOMER_REQUEST, resumen básico)
-        Evt->>DB: INSERT agent.events (pedido, últimos mensajes, motivo)
+        EscSvc->>Evt: record(ESCALATED, { reason: CUSTOMER_REQUEST, summary })
+        Evt->>DB: INSERT agent.events
     end
 
-    DB-)RT: postgres_changes llega a la bandeja humana
+    Note over DB: La bandeja humana lo recibe por postgres_changes en agent.events
     Ctrl-->>Cliente: 200 { status: ESCALATED }
-    Note over EscSvc,DB: El worker revisa el status antes de responder, si ya es escalated descarta su respuesta
+    Note over EscSvc,DB: Si el worker estaba procesando, ve el status escalated al guardar y descarta su respuesta
 ```
 
+## 5. Sweeper (cron del worker, cada minuto)
 
+```mermaid
+sequenceDiagram
+    participant Cron as sweeper (cron de arq)
+    participant DB as Supabase DB
+    participant Q as Cola arq (Redis)
 
-# WORKER:
+    Cron->>DB: UPDATE agent.conversations SET status = abandoned WHERE status = active AND last_activity_at < now() - 30 min
+    Note over Cron,DB: Así la métrica de abandono es real aunque el cliente no vuelva a escribir
+
+    Cron->>DB: SELECT conversation_id, max(seq) FROM agent.messages WHERE status = RECEIVED AND created_at < now() - 30 s GROUP BY conversation_id
+    loop Cada conversación atascada
+        Cron->>Q: enqueue(process_conversation, { conversationId, customerId, upToSeq, traceId }, job_id = conv-conversationId-upToSeq)
+    end
+    Note over Cron,Q: El job_id repetido evita duplicar trabajo si el job original sigue en la cola
+```
+
+# WORKER
 
 ```mermaid
 sequenceDiagram
     actor Cliente as Cliente (React SPA)
-    participant Queue as BullMQ (Redis)
+    participant Queue as Cola arq (Redis)
     participant Worker as agent_worker.py
     participant Graph as SupervisorGraph (LangGraph)
     participant InGuard as input_guard node
@@ -224,33 +271,30 @@ sequenceDiagram
     participant OutGuard as output_guard node
     participant LLM as OpenAI (LLMPort)
     participant DB as Supabase DB
+    participant RT as Supabase Realtime
     participant LF as Langfuse (TracingPort)
 
-    Queue->>Worker: job process_message({ messageId, conversationId, customerId, trace_id })
+    Queue->>Worker: process_conversation({ conversationId, customerId, upToSeq, traceId })
 
     Worker->>Worker: Adquiere lock conv:{conversationId} (Redis SET NX PX)
-    alt Lock ocupado (otro mensaje de la misma conversación en curso)
-        Worker-->>Queue: Re-encola con delay corto (mantiene el orden por conversación)
+    alt Lock ocupado (otro job de la misma conversación en curso)
+        Worker-->>Queue: Retry con delay corto (mantiene el orden por conversación)
     else Lock adquirido
 
-        Worker->>DB: SELECT agent.messages WHERE id = messageId
-        DB-->>Worker: message
-        alt message.status = PROCESSED
-            Worker-->>Queue: complete (ya procesado, reintento idempotente)
-        else Mensaje pendiente
+        Worker->>DB: SELECT agent.messages WHERE conversation_id AND status = RECEIVED AND seq <= upToSeq
+        alt No hay mensajes pendientes
+            Worker-->>Queue: complete (otro job ya los procesó)
+        else Hay mensajes pendientes
 
-            Worker-)LF: startTrace(trace_id, conversationId)
+            Worker-)LF: startTrace(traceId, conversationId)
             Worker->>DB: SELECT últimos N mensajes de la conversación
-            DB-->>Worker: history
-            Worker->>Graph: invoke({ customer_id, conversation_id, history, message, attachment })
+            Worker->>Graph: invoke({ customer_id, conversation_id, history, pending_messages, attachment })
 
-            Graph->>InGuard: inspect(message)
-            InGuard->>InGuard: Normaliza, limita longitud, detecta inyección y enmascara PII
+            Graph->>InGuard: inspect(pending_messages)
+            InGuard->>InGuard: Limita longitud, detecta inyección y enmascara PII
             alt Inyección o abuso evidente
                 InGuard-->>Graph: route = REFUSAL
             else Mensaje limpio
-                InGuard-->>Graph: message saneado
-
                 Graph->>Router: classify(message, history)
                 Router->>LLM: Structured output { intent, confidence, entities }
                 LLM-->>Router: { intent: claim_missing_item, confidence: 0.92, entities: { order_id } }
@@ -258,19 +302,14 @@ sequenceDiagram
                 alt confidence menor al umbral o intent ambiguo
                     Router-->>Graph: route = CLARIFY
                 else Intent claro
-                    Router-->>Graph: intent + entities
-
                     Graph->>Registry: resolve(intent)
                     alt Intent sin agente registrado
                         Registry-->>Graph: route = ESCALATE (reason: NO_AGENT_FOR_INTENT)
                     else Agente encontrado
-                        Registry-->>Graph: ClaimsAgent
-
                         Graph->>Claims: run(state)
 
                         Claims->>Tools: getOrder(order_id, customer_id)
                         Tools->>DB: SELECT core.orders WHERE id = order_id AND customer_id = customer_id
-                        DB-->>Tools: order | null
                         Tools-->>Claims: order | null
 
                         alt Pedido inexistente o de otro cliente
@@ -281,7 +320,6 @@ sequenceDiagram
                                 Claims->>Tools: registerEvidence(attachment_path)
                                 Tools->>Tools: Calcula perceptual hash
                                 Tools->>DB: INSERT agent.evidence(phash) ON CONFLICT (phash) DO NOTHING
-                                DB-->>Tools: { created: boolean }
                                 alt Hash ya usado en otro reclamo
                                     Tools-->>Claims: flags.reused_photo = true
                                 else Foto nueva
@@ -290,9 +328,7 @@ sequenceDiagram
                             end
 
                             Claims->>Policy: evaluate(action_type = refund, ClaimContext)
-                            Policy->>Policy: for(refund) resuelve RefundPolicy v1
                             Policy->>DB: SELECT reembolsos del cliente en los últimos 30 días
-                            DB-->>Policy: refund_history
                             Policy-->>Claims: Decision { outcome, amount, reason_code, policy_version }
                             Note over Claims,Policy: El LLM nunca decide montos, la política es determinista
 
@@ -300,9 +336,7 @@ sequenceDiagram
 
                             alt outcome = APPROVE
                                 Claims->>Exec: execute(decision)
-                                Exec->>Exec: for(refund) resuelve RefundExecutor
                                 Exec->>DB: INSERT agent.refunds(decision_id UNIQUE) ON CONFLICT DO NOTHING
-                                DB-->>Exec: { created: boolean }
                                 Exec-->>Claims: EXECUTED | ALREADY_EXECUTED
                                 Claims-->>Graph: route = RESPOND (decision)
                             else outcome = DENY
@@ -315,22 +349,16 @@ sequenceDiagram
                 end
             end
 
-            opt route = ESCALATE
-                Graph->>DB: UPDATE agent.conversations SET status = escalated
-                Graph->>DB: INSERT agent.escalations(conversation_id, reason, summary)
-            end
-
             Graph->>Resp: compose(route, decision)
             alt route = REFUSAL
                 Resp->>Resp: Usa la plantilla segura de rechazo (sin LLM)
             else route = RESPOND, CLARIFY o ESCALATE
-                Resp->>LF: getPrompt(responder, versión activa)
-                Resp->>LLM: Redacta la respuesta con la decisión como hechos cerrados
+                Resp->>LLM: Redacta con el prompt versionado del repo y la decisión como hechos cerrados
                 LLM-->>Resp: draft
             end
 
             Resp->>OutGuard: check(draft, decision)
-            OutGuard->>OutGuard: Verifica monto igual a decision.amount, sin PII ajena, sin system prompt y sin promesas fuera de política
+            OutGuard->>OutGuard: Monto igual a decision.amount, sin PII ajena, sin system prompt, sin promesas fuera de política
             alt Falla alguna verificación
                 OutGuard-->>Graph: Plantilla segura según route + flag OUTPUT_BLOCKED
             else Pasa
@@ -339,14 +367,29 @@ sequenceDiagram
 
             Graph-->>Worker: final_state { response, route, decision_id?, flags }
 
-            Worker->>DB: BEGIN
-            Worker->>DB: INSERT agent.messages(role=assistant, content=response)
-            Worker->>DB: UPDATE agent.messages SET status = PROCESSED WHERE id = messageId
-            Worker->>DB: INSERT agent.events(trace_id, route, decision_id, flags) con PII enmascarada
-            Worker->>DB: COMMIT
-            DB-)Cliente: Realtime postgres_changes (nuevo mensaje del asistente)
+            rect rgba(120, 120, 120, 0.12)
+                Note over Worker,DB: Una sola transacción
+                Worker->>DB: SELECT agent.conversations WHERE id FOR UPDATE
+                alt El cliente pidió humano mientras se procesaba (status = escalated)
+                    Worker->>DB: UPDATE agent.messages SET status = FORWARDED WHERE pendientes
+                    Note over Worker,DB: Se descarta la respuesta, el humano ya tiene el caso
+                else Sigue active
+                    opt route = ESCALATE
+                        Worker->>DB: UPDATE agent.conversations SET status = escalated
+                        Worker->>DB: INSERT agent.events(ESCALATED, { reason, summary })
+                    end
+                    Worker->>DB: UPDATE last_seq = last_seq + 1 RETURNING last_seq
+                    Worker->>DB: INSERT agent.messages(role = assistant, text = response, seq)
+                    Worker->>DB: UPDATE agent.messages SET status = PROCESSED WHERE pendientes
+                    Worker->>DB: INSERT agent.events(TURN, trace_id, route, decision_id, flags) con PII enmascarada
+                end
+            end
 
-            Worker-)LF: endTrace(scores, costo, latencia, route)
+            Worker-)RT: Broadcast a conversation:conversationId { role, text, created_at, seq }
+            RT-)Cliente: Nuevo mensaje del asistente
+            Note over RT,Cliente: Si el Broadcast se pierde, el cliente lo recupera con el backfill
+
+            Worker-)LF: endTrace(costo, latencia, route)
             Note over Worker,LF: Fire and forget, una caída de Langfuse no tumba el job
             Worker->>Worker: Libera lock conv:{conversationId}
             Worker-->>Queue: complete
@@ -355,13 +398,12 @@ sequenceDiagram
 
     alt El job lanza excepción (timeout del LLM, error de DB)
         Worker->>Worker: Libera el lock en finally
-        Worker-->>Queue: failed y reintento con backoff exponencial
-        opt Intentos agotados (DLQ)
-            Queue->>Worker: evento failed definitivo
-            Worker->>DB: UPDATE agent.conversations SET status = escalated (reason: SYSTEM_FAILURE)
-            Worker->>DB: INSERT agent.messages(role=assistant, plantilla "te paso con un agente humano")
-            DB-)Cliente: Realtime postgres_changes
+        Worker-->>Queue: Retry con backoff
+        opt Era el último intento (max_tries)
+            Worker->>DB: UPDATE agent.conversations SET status = escalated
+            Worker->>DB: INSERT agent.events(ESCALATED, { reason: SYSTEM_FAILURE })
+            Worker->>DB: INSERT agent.messages(role = assistant, plantilla "te paso con un agente humano")
+            Worker-)RT: Broadcast a conversation:conversationId
         end
     end
-
 ```
