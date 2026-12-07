@@ -202,3 +202,166 @@ sequenceDiagram
     Ctrl-->>Cliente: 200 { status: ESCALATED }
     Note over EscSvc,DB: El worker revisa el status antes de responder, si ya es escalated descarta su respuesta
 ```
+
+
+
+# WORKER:
+
+```mermaid
+sequenceDiagram
+    actor Cliente as Cliente (React SPA)
+    participant Queue as BullMQ (Redis)
+    participant Worker as agent_worker.py
+    participant Graph as SupervisorGraph (LangGraph)
+    participant InGuard as input_guard node
+    participant Router as router node
+    participant Registry as AgentRegistry
+    participant Claims as ClaimsAgent (subgrafo)
+    participant Tools as QuickBiteGateway (tools)
+    participant Policy as PolicyRegistry
+    participant Exec as ExecutorRegistry
+    participant Resp as responder node
+    participant OutGuard as output_guard node
+    participant LLM as OpenAI (LLMPort)
+    participant DB as Supabase DB
+    participant LF as Langfuse (TracingPort)
+
+    Queue->>Worker: job process_message({ messageId, conversationId, customerId, trace_id })
+
+    Worker->>Worker: Adquiere lock conv:{conversationId} (Redis SET NX PX)
+    alt Lock ocupado (otro mensaje de la misma conversación en curso)
+        Worker-->>Queue: Re-encola con delay corto (mantiene el orden por conversación)
+    else Lock adquirido
+
+        Worker->>DB: SELECT agent.messages WHERE id = messageId
+        DB-->>Worker: message
+        alt message.status = PROCESSED
+            Worker-->>Queue: complete (ya procesado, reintento idempotente)
+        else Mensaje pendiente
+
+            Worker-)LF: startTrace(trace_id, conversationId)
+            Worker->>DB: SELECT últimos N mensajes de la conversación
+            DB-->>Worker: history
+            Worker->>Graph: invoke({ customer_id, conversation_id, history, message, attachment })
+
+            Graph->>InGuard: inspect(message)
+            InGuard->>InGuard: Normaliza, limita longitud, detecta inyección y enmascara PII
+            alt Inyección o abuso evidente
+                InGuard-->>Graph: route = REFUSAL
+            else Mensaje limpio
+                InGuard-->>Graph: message saneado
+
+                Graph->>Router: classify(message, history)
+                Router->>LLM: Structured output { intent, confidence, entities }
+                LLM-->>Router: { intent: claim_missing_item, confidence: 0.92, entities: { order_id } }
+
+                alt confidence menor al umbral o intent ambiguo
+                    Router-->>Graph: route = CLARIFY
+                else Intent claro
+                    Router-->>Graph: intent + entities
+
+                    Graph->>Registry: resolve(intent)
+                    alt Intent sin agente registrado
+                        Registry-->>Graph: route = ESCALATE (reason: NO_AGENT_FOR_INTENT)
+                    else Agente encontrado
+                        Registry-->>Graph: ClaimsAgent
+
+                        Graph->>Claims: run(state)
+
+                        Claims->>Tools: getOrder(order_id, customer_id)
+                        Tools->>DB: SELECT core.orders WHERE id = order_id AND customer_id = customer_id
+                        DB-->>Tools: order | null
+                        Tools-->>Claims: order | null
+
+                        alt Pedido inexistente o de otro cliente
+                            Claims-->>Graph: route = CLARIFY (respuesta genérica, no confirma si existe)
+                        else Pedido válido
+
+                            opt Hay foto adjunta
+                                Claims->>Tools: registerEvidence(attachment_path)
+                                Tools->>Tools: Calcula perceptual hash
+                                Tools->>DB: INSERT agent.evidence(phash) ON CONFLICT (phash) DO NOTHING
+                                DB-->>Tools: { created: boolean }
+                                alt Hash ya usado en otro reclamo
+                                    Tools-->>Claims: flags.reused_photo = true
+                                else Foto nueva
+                                    Tools-->>Claims: evidence_id
+                                end
+                            end
+
+                            Claims->>Policy: evaluate(action_type = refund, ClaimContext)
+                            Policy->>Policy: for(refund) resuelve RefundPolicy v1
+                            Policy->>DB: SELECT reembolsos del cliente en los últimos 30 días
+                            DB-->>Policy: refund_history
+                            Policy-->>Claims: Decision { outcome, amount, reason_code, policy_version }
+                            Note over Claims,Policy: El LLM nunca decide montos, la política es determinista
+
+                            Claims->>DB: INSERT agent.decisions(decision_id, outcome, amount, policy_version)
+
+                            alt outcome = APPROVE
+                                Claims->>Exec: execute(decision)
+                                Exec->>Exec: for(refund) resuelve RefundExecutor
+                                Exec->>DB: INSERT agent.refunds(decision_id UNIQUE) ON CONFLICT DO NOTHING
+                                DB-->>Exec: { created: boolean }
+                                Exec-->>Claims: EXECUTED | ALREADY_EXECUTED
+                                Claims-->>Graph: route = RESPOND (decision)
+                            else outcome = DENY
+                                Claims-->>Graph: route = RESPOND (decision)
+                            else outcome = ESCALATE (monto alto, foto reusada o patrón de abuso)
+                                Claims-->>Graph: route = ESCALATE (decision.reason_code)
+                            end
+                        end
+                    end
+                end
+            end
+
+            opt route = ESCALATE
+                Graph->>DB: UPDATE agent.conversations SET status = escalated
+                Graph->>DB: INSERT agent.escalations(conversation_id, reason, summary)
+            end
+
+            Graph->>Resp: compose(route, decision)
+            alt route = REFUSAL
+                Resp->>Resp: Usa la plantilla segura de rechazo (sin LLM)
+            else route = RESPOND, CLARIFY o ESCALATE
+                Resp->>LF: getPrompt(responder, versión activa)
+                Resp->>LLM: Redacta la respuesta con la decisión como hechos cerrados
+                LLM-->>Resp: draft
+            end
+
+            Resp->>OutGuard: check(draft, decision)
+            OutGuard->>OutGuard: Verifica monto igual a decision.amount, sin PII ajena, sin system prompt y sin promesas fuera de política
+            alt Falla alguna verificación
+                OutGuard-->>Graph: Plantilla segura según route + flag OUTPUT_BLOCKED
+            else Pasa
+                OutGuard-->>Graph: draft aprobado
+            end
+
+            Graph-->>Worker: final_state { response, route, decision_id?, flags }
+
+            Worker->>DB: BEGIN
+            Worker->>DB: INSERT agent.messages(role=assistant, content=response)
+            Worker->>DB: UPDATE agent.messages SET status = PROCESSED WHERE id = messageId
+            Worker->>DB: INSERT agent.events(trace_id, route, decision_id, flags) con PII enmascarada
+            Worker->>DB: COMMIT
+            DB-)Cliente: Realtime postgres_changes (nuevo mensaje del asistente)
+
+            Worker-)LF: endTrace(scores, costo, latencia, route)
+            Note over Worker,LF: Fire and forget, una caída de Langfuse no tumba el job
+            Worker->>Worker: Libera lock conv:{conversationId}
+            Worker-->>Queue: complete
+        end
+    end
+
+    alt El job lanza excepción (timeout del LLM, error de DB)
+        Worker->>Worker: Libera el lock en finally
+        Worker-->>Queue: failed y reintento con backoff exponencial
+        opt Intentos agotados (DLQ)
+            Queue->>Worker: evento failed definitivo
+            Worker->>DB: UPDATE agent.conversations SET status = escalated (reason: SYSTEM_FAILURE)
+            Worker->>DB: INSERT agent.messages(role=assistant, plantilla "te paso con un agente humano")
+            DB-)Cliente: Realtime postgres_changes
+        end
+    end
+
+```
