@@ -105,6 +105,16 @@ class InboundMessageDbService:
         async with self._session_factory() as session, session.begin():
             await inbound_message_repository.mark_message_done(session, message_id)
 
+    async def count_recent(self, user_id: uuid.UUID, up_to_id: int, window_s: int) -> int:
+        async with self._session_factory() as session:
+            return await inbound_message_repository.count_recent_messages(
+                session, user_id=user_id, up_to_id=up_to_id, window_s=window_s
+            )
+
+    async def clear_payload(self, message_id: int) -> None:
+        async with self._session_factory() as session, session.begin():
+            await inbound_message_repository.clear_message_payload(session, message_id)
+
     # Saves the error and retries later with backoff, or fails the message on its last attempt.
     async def mark_failed_attempt(
         self, message_id: int, error: str, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS
