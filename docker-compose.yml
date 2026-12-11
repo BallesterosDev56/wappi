@@ -7,6 +7,10 @@ services:
       APP_ENV: ${APP_ENV:-local}
       KAPSO_WEBHOOK_SECRET: ${KAPSO_WEBHOOK_SECRET:-}
       WEBHOOK_WORKER_COUNT: ${WEBHOOK_WORKER_COUNT:-4}
+      DATABASE_URL: postgresql://wappi:wappi@db:5432/wappi
+    depends_on:
+      db:
+        condition: service_healthy
   db:
     image: postgres:16
     ports:

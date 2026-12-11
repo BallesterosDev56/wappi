@@ -1,9 +1,11 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 AppEnvironment = Literal["local", "test"]
+OrderMode = Literal["dry_run", "handoff", "live"]
+LIST_SEPARATOR = ","
 
 
 # All the API config, read from env vars and checked once at startup so a typo crashes early.
@@ -24,3 +26,47 @@ class Settings(BaseSettings):
 
     # 6. How long we remember a processed event; must outlive Kapso's retries (about 50 seconds).
     PROCESSED_EVENT_TTL_SECONDS: int = Field(default=86_400, ge=60)
+
+    # 7. Database; the default points at the compose Postgres exposed on the host.
+    DATABASE_URL: str = "postgresql://wappi:wappi@localhost:5433/wappi"
+    PUBLIC_BASE_URL: str = "http://localhost:8000"
+
+    # 8. Kapso (WhatsApp) and Rappi OAuth settings; secrets stay None until configured.
+    KAPSO_API_KEY: SecretStr | None = None
+    KAPSO_PHONE_NUMBER_ID: str = ""
+    RAPPI_CLIENT_ID: str = ""
+    TOKEN_ENCRYPTION_KEY: SecretStr | None = None
+
+    # 9. Empty allowlist means nobody is allowed; NoDecode lets the validator split the raw string.
+    ALLOWED_WA_IDS: Annotated[set[str], NoDecode] = Field(default_factory=set)
+
+    # 10. Safe by default: no MCP writes and orders are only simulated.
+    MCP_WRITES_ENABLED: bool = False
+    ORDER_MODE: OrderMode = "dry_run"
+    ORDER_MAX_TOTAL: int = Field(default=0, ge=0)
+    ORDER_MAX_PER_DAY: int = Field(default=0, ge=0)
+    CARD_IMAGES_ENABLED: bool = True
+
+    # 11. LLM, speech-to-text and observability.
+    OPENAI_API_KEY: SecretStr | None = None
+    GROQ_API_KEY: SecretStr | None = None
+    LLM_AGENT_MODEL: str = ""
+    LLM_MOOD_MODEL: str = ""
+    LLM_ALIGN_MODEL: str = ""
+    LLM_CONFIRM_MODEL: str = ""
+    STT_MODEL: str = ""
+    LANGFUSE_PUBLIC_KEY: SecretStr | None = None
+    LANGFUSE_SECRET_KEY: SecretStr | None = None
+    LANGFUSE_HOST: str = ""
+
+    # 12. Parallel workers that drain inbound_messages.
+    WORKER_COUNT: int = Field(default=4, ge=1, le=64)
+
+    # Turns "a, b" from the env into {"a", "b"}, dropping blanks; real sets pass through.
+    @field_validator("ALLOWED_WA_IDS", mode="before")
+    @classmethod
+    def split_allowed_wa_ids(cls, raw_value: object) -> object:
+        if not isinstance(raw_value, str):
+            return raw_value
+        parts = (part.strip() for part in raw_value.split(LIST_SEPARATOR))
+        return {part for part in parts if part}

@@ -1,0 +1,9 @@
+# Mirrors pyproject's [tool.ruff]; alembic/ is our migrations folder, but isort must treat the library as third-party.
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[lint.isort]
+known-third-party = ["alembic"]
