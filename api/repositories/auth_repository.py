@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -14,12 +15,29 @@ class AuthRepository:
 
     async def save_credentials(self, user_id: UUID, access: bytes, refresh: bytes, expires: datetime, key_version: int) -> None:
         async with self.session_factory() as session:
-            await session.execute(text("""INSERT INTO rappi_credentials
-                (user_id,access_token_enc,refresh_token_enc,expires_at,key_version)
-                VALUES (:u,:a,:r,:e,:v) ON CONFLICT (user_id) DO UPDATE SET
-                access_token_enc=:a,refresh_token_enc=:r,expires_at=:e,key_version=:v,updated_at=now()"""),
-                {"u": user_id, "a": access, "r": refresh, "e": expires, "v": key_version})
+            await self.save_credentials_in_session(session, user_id, access, refresh, expires, key_version)
             await session.commit()
+
+    async def save_credentials_in_session(
+        self, session: Any, user_id: UUID, access: bytes, refresh: bytes,
+        expires: datetime, key_version: int,
+    ) -> None:
+        await session.execute(text("""INSERT INTO rappi_credentials
+            (user_id,access_token_enc,refresh_token_enc,expires_at,key_version)
+            VALUES (:u,:a,:r,:e,:v) ON CONFLICT (user_id) DO UPDATE SET
+            access_token_enc=:a,refresh_token_enc=:r,expires_at=:e,key_version=:v,updated_at=now()"""),
+            {"u": user_id, "a": access, "r": refresh, "e": expires, "v": key_version})
+
+    async def with_credentials_lock(
+        self, user_id: UUID, operation: Callable[[Any, Any], Awaitable[Any]]
+    ) -> Any:
+        async with self.session_factory() as session:
+            row = (await session.execute(text("""SELECT access_token_enc,refresh_token_enc,
+                expires_at,key_version FROM rappi_credentials WHERE user_id=:u FOR UPDATE"""),
+                {"u": user_id})).mappings().first()
+            result = await operation(dict(row) if row else None, session)
+            await session.commit()
+            return result
 
     async def get_credentials(self, user_id: UUID, lock: bool = False) -> Any:
         async with self.session_factory() as session:
