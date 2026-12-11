@@ -40,3 +40,8 @@ EXPIRE_OVERDUE = text("""
     SET status = 'EXPIRED', decided_at = now()
     WHERE status = 'PENDING' AND expires_at <= now()
 """)
+
+
+async def expire_overdue(session: Any) -> int:
+    result = await session.execute(EXPIRE_OVERDUE)
+    return result.rowcount

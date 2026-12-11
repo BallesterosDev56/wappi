@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
+from api.repositories import order_intent_repository
 from api.repositories.order_intent_repository import OrderIntent, row_to_intent
 
 
@@ -129,8 +130,4 @@ class OrderIntentDbService:
 
     async def expire_overdue(self) -> int:
         async with self.session_factory() as session, session.begin():
-            result = await session.execute(text("""
-                UPDATE order_intents SET status='EXPIRED', decided_at=now()
-                WHERE status='PENDING' AND expires_at <= now()
-            """))
-            return result.rowcount
+            return await order_intent_repository.expire_overdue(session)
