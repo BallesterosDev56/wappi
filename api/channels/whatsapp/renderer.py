@@ -11,6 +11,7 @@ from api.core.outbound_message import (
 # --- CONSTANTS ----------------------------------------------------------------
 
 MAX_CARDS = 3
+MAX_MESSAGES = 4
 MAX_ROWS = 10
 MAX_ROW_TITLE = 24
 MAX_ROW_DESCRIPTION = 72
@@ -98,6 +99,16 @@ def _render_order_summary(summary: OrderSummary, wa_id: str) -> dict:
     return _text_message(wa_id, "\n".join(lines))
 
 
+# Caps the whole outbound at MAX_MESSAGES, always keeping a trailing choice list so the user can answer.
+def _cap_messages(messages: list[dict]) -> list[dict]:
+    if len(messages) <= MAX_MESSAGES:
+        # 3. A recommendation never exceeds MAX_MESSAGES, extra Text/Link parts are dropped.
+    return _cap_messages(messages)
+    if messages[-1]["type"] == "interactive":
+        return [*messages[: MAX_MESSAGES - 1], messages[-1]]
+    return messages[:MAX_MESSAGES]
+
+
 # --- RENDERER -----------------------------------------------------------------
 
 
@@ -122,4 +133,5 @@ def render_outbound(
             messages.append(_text_message(wa_id, f"{part.label}: {part.url}"))
         elif isinstance(part, Text):
             messages.append(_text_message(wa_id, part.body))
-    return messages
+    # 3. A recommendation never exceeds MAX_MESSAGES, extra Text/Link parts are dropped.
+    return _cap_messages(messages)
