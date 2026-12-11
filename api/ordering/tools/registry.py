@@ -54,7 +54,10 @@ LLM_TOOLS = {
     "view_cart": ToolSpec("view_cart", "Muestra el carrito y sus totales.", EmptyArgs, view_cart),
     "reorder_usual": ToolSpec("reorder_usual", "Revisa lo de siempre.", EmptyArgs, reorder_usual),
     "save_preference": ToolSpec(
-        "save_preference", "Guarda una preferencia explícita.", PreferenceArgs, save_preference
+        "save_preference",
+        "Guarda una preferencia duradera (gusto, alergia, dieta, presupuesto) confirmada.",
+        PreferenceArgs,
+        save_preference,
     ),
     "request_order_confirmation": ToolSpec(
         "request_order_confirmation",

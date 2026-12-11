@@ -65,6 +65,8 @@ def build_tool_context(
 ) -> ToolContext:
     slots = state.get("session_slots") or {}
     user_context = state.get("user_context") or {}
+    profile = user_context.get("profile") or {}
+    constraints = profile.get("constraints") or {}
     address_id = slots.get("address_id")
     return ToolContext(
         gateway=configurable["gateway"],
@@ -79,6 +81,14 @@ def build_tool_context(
         confirmation=recorder,
         align_picks=deps.align_picks,
         map_mood=deps.map_mood,
+        taste=list(user_context.get("taste") or profile.get("taste") or []),
+        dietetic_restrictions=list(constraints.get("dietetic_restrictions") or []),
+        usual_items=list(profile.get("usual_items") or []),
+        favorite_store_ids=[
+            int(store["store_id"])
+            for store in (profile.get("favorite_stores") or [])
+            if store.get("store_id") is not None
+        ],
     )
 
 
@@ -95,6 +105,46 @@ def proposal_to_dict(proposal: Any) -> dict[str, Any]:
     }
 
 
+def _append_unique(items: list[str], value: str) -> list[str]:
+    needle = value.strip().lower()
+    if any(existing.strip().lower() == needle for existing in items):
+        return list(items)
+    return [*items, value]
+
+
+def _apply_saved_preference(
+    user_context: dict[str, Any] | None, saved: dict[str, str]
+) -> dict[str, Any]:
+    updated = dict(user_context or {})
+    profile = dict(updated.get("profile") or {})
+    constraints = dict(profile.get("constraints") or {})
+    key, value = saved["key"], saved["value"]
+
+    if key == "allergies":
+        allergies = _append_unique(list(updated.get("allergies") or []), value)
+        updated["allergies"] = allergies
+        constraints["allergies"] = allergies
+    elif key == "dietetic_restrictions":
+        constraints["dietetic_restrictions"] = _append_unique(
+            list(constraints.get("dietetic_restrictions") or []), value
+        )
+    elif key == "taste":
+        taste = _append_unique(list(updated.get("taste") or profile.get("taste") or []), value)
+        updated["taste"] = taste
+        profile["taste"] = taste
+    elif key in ("budget", "family_group"):
+        profile[key] = value
+    else:
+        extras = dict(profile.get("extra") or {})
+        extras[key] = _append_unique(list(extras.get(key) or []), value)
+        profile["extra"] = extras
+
+    profile["constraints"] = constraints
+    profile["cold_start"] = False
+    updated["profile"] = profile
+    return updated
+
+
 # Builds the state update of one tool call: tool message, refs, cards and the proposal if any.
 def build_tool_update(
     spec: ToolSpec, runtime: ToolCallRuntime, result: Any, context: ToolContext, recorder: Any
@@ -105,6 +155,10 @@ def build_tool_update(
         "messages": [ToolMessage(content=result.summary, tool_call_id=runtime.tool_call_id)],
         "catalog_refs": context.catalog_refs.to_dict(),
     }
+    if spec.name == "save_preference" and isinstance(result.data.get("saved"), dict):
+        update["user_context"] = _apply_saved_preference(
+            runtime.state.get("user_context"), result.data["saved"]
+        )
     if recorder.last_proposal is not None:
         proposal = proposal_to_dict(recorder.last_proposal)
         update["proposal"] = proposal
