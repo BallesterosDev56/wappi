@@ -11,6 +11,17 @@ DB_SERVICES_DIR = API_PACKAGE_DIR / "db_services"
 ROUTERS_DIR = API_PACKAGE_DIR / "routers"
 REPOSITORIES_MODULE = "api.repositories"
 DB_SERVICES_MODULE = "api.db_services"
+ORDERING_DIR = API_PACKAGE_DIR / "ordering"
+AGENT_GRAPH_DIR = API_PACKAGE_DIR / "agent_graph"
+ORDERING_FORBIDDEN_MODULES = [
+    "langgraph",
+    "langchain",
+    "langchain_core",
+    "api.channels",
+    "api.agent_graph",
+    "api.turns",
+]
+MCP_CLIENT_FORBIDDEN_MODULES = ["api.ordering.mcp_gateway", "mcp"]
 
 
 # --- HELPERS ------------------------------------------------------------------
@@ -81,4 +92,22 @@ def test_only_db_services_import_repositories(source_file):
 def test_routers_only_talk_to_services(source_file, forbidden_module):
     assert not imports_module(source_file, forbidden_module), (
         f"{source_file} imports {forbidden_module}; routers must go through api/services/"
+    )
+
+
+# Fails if ordering imports langgraph, langchain, channels or the agent graph.
+@pytest.mark.parametrize("source_file", python_files_in(ORDERING_DIR), ids=repo_relative_id)
+@pytest.mark.parametrize("forbidden_module", ORDERING_FORBIDDEN_MODULES)
+def test_ordering_has_no_framework_or_channel_imports(source_file, forbidden_module):
+    assert not imports_module(source_file, forbidden_module), (
+        f"{source_file} imports {forbidden_module}; ordering must stay framework-free"
+    )
+
+
+# Fails if agent_graph imports the MCP client; it must go through ordering.
+@pytest.mark.parametrize("source_file", python_files_in(AGENT_GRAPH_DIR), ids=repo_relative_id)
+@pytest.mark.parametrize("forbidden_module", MCP_CLIENT_FORBIDDEN_MODULES)
+def test_agent_graph_never_imports_mcp_client(source_file, forbidden_module):
+    assert not imports_module(source_file, forbidden_module), (
+        f"{source_file} imports {forbidden_module}; agent_graph must call ordering only"
     )
