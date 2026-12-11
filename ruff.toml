@@ -6,4 +6,5 @@ target-version = "py312"
 select = ["E", "F", "I", "B", "UP"]
 
 [lint.isort]
+known-first-party = ["api"]
 known-third-party = ["alembic"]
