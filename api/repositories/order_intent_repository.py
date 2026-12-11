@@ -7,6 +7,8 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import text
+
 
 @dataclass
 class OrderIntent:
@@ -31,3 +33,10 @@ def row_to_intent(row: Any) -> OrderIntent | None:
     if row is None:
         return None
     return OrderIntent(**dict(row._mapping))
+
+
+EXPIRE_OVERDUE = text("""
+    UPDATE order_intents
+    SET status = 'EXPIRED', decided_at = now()
+    WHERE status = 'PENDING' AND expires_at <= now()
+""")

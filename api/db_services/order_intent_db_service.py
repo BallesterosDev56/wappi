@@ -126,3 +126,11 @@ class OrderIntentDbService:
                 {"user_id": user_id},
             )
             return int(result.scalar_one())
+
+    async def expire_overdue(self) -> int:
+        async with self.session_factory() as session, session.begin():
+            result = await session.execute(text("""
+                UPDATE order_intents SET status='EXPIRED', decided_at=now()
+                WHERE status='PENDING' AND expires_at <= now()
+            """))
+            return result.rowcount
