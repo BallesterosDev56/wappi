@@ -4,7 +4,7 @@ Pide en Rappi desde WhatsApp, por chat o por llamada de voz.
 
 Wappi es un agente conversacional que busca productos, arma el carrito y confirma el pedido en tu cuenta Rappi, sin salir de WhatsApp. Proyecto para el Hackathon de Rappi.
 
-**Landing:** [wappi-landing.vercel.app](https://wappi-landing.vercel.app)
+**Landing:** [wappi-landing-tau.vercel.app](https://wappi-landing-tau.vercel.app)
 
 ## Stack
 
