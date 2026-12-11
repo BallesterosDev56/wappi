@@ -7,7 +7,6 @@ from pydantic import BaseModel
 from api.core.settings import Settings
 from api.core.trace_id_middleware import read_trace_id
 from api.core.webhook_signature import is_valid_signature
-from api.services.event_dispatcher import QueueSaturatedError
 from api.services.kapso_webhook_ingestion_service import (
     IngestionOutcome,
     KapsoWebhookIngestionService,
@@ -16,8 +15,6 @@ from api.services.kapso_webhook_ingestion_service import (
 # --- CONSTANTS ----------------------------------------------------------------
 
 SIGNATURE_HEADER = "X-Webhook-Signature"
-IDEMPOTENCY_KEY_HEADER = "X-Idempotency-Key"
-RETRY_AFTER_SECONDS = "10"
 
 # --- MODELS -------------------------------------------------------------------
 
@@ -52,7 +49,7 @@ def get_ingestion_service(request: Request) -> KapsoWebhookIngestionService:
 kapso_webhook_router = APIRouter(tags=["webhooks"])
 
 
-# Receives Meta events forwarded by Kapso: verify, dedupe, queue and answer 200 right away.
+# Receives Meta events forwarded by Kapso: verify, insert into the queue and answer 200 right away.
 @kapso_webhook_router.post("/webhooks/kapso", dependencies=[Depends(require_valid_kapso_signature)])
 async def receive_kapso_webhook(
     request: Request,
@@ -60,15 +57,5 @@ async def receive_kapso_webhook(
 ) -> WebhookAck:
     # 1. The signature dependency already read and cached the body, so these are the same bytes.
     raw_body = await request.body()
-    try:
-        result = await ingestion_service.ingest(
-            raw_body=raw_body,
-            idempotency_key=request.headers.get(IDEMPOTENCY_KEY_HEADER),
-            trace_id=read_trace_id(request),
-        )
-    except QueueSaturatedError as saturated_error:
-        # 2. Non-2xx makes Kapso retry later, which is what we want when we are overloaded.
-        raise HTTPException(
-            HTTPStatus.SERVICE_UNAVAILABLE, headers={"Retry-After": RETRY_AFTER_SECONDS}
-        ) from saturated_error
+    result = await ingestion_service.ingest(raw_body=raw_body, trace_id=read_trace_id(request))
     return WebhookAck(status=result.outcome)
