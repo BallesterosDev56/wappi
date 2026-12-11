@@ -4,6 +4,10 @@ from typing import Any, Protocol
 
 import httpx
 
+KAPSO_MEDIA_URL = "https://api.kapso.ai/meta/whatsapp/v24.0/{media_id}"
+GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+REQUEST_TIMEOUT_S = 30.0
+
 
 class VoiceTranscriber(Protocol):
     async def transcribe(self, media_id: str) -> str: ...
@@ -14,15 +18,44 @@ class GroqWhisperTranscriber:
         self.settings = settings
 
     async def transcribe(self, media_id: str) -> str:
-        kapso_key = self.settings.KAPSO_API_KEY.get_secret_value()
-        groq_key = self.settings.GROQ_API_KEY.get_secret_value()
+        if not str(media_id).strip():
+            raise ValueError("media_id is required for voice transcription")
+        kapso_secret = self.settings.KAPSO_API_KEY
+        groq_secret = self.settings.GROQ_API_KEY
+        if kapso_secret is None or not kapso_secret.get_secret_value().strip():
+            raise RuntimeError("KAPSO_API_KEY is required for voice transcription")
+        if groq_secret is None or not groq_secret.get_secret_value().strip():
+            raise RuntimeError("GROQ_API_KEY is required for voice transcription")
+        phone_number_id = str(self.settings.KAPSO_PHONE_NUMBER_ID).strip()
+        if not phone_number_id:
+            raise RuntimeError("KAPSO_PHONE_NUMBER_ID is required for voice transcription")
+        kapso_key = kapso_secret.get_secret_value()
+        groq_key = groq_secret.get_secret_value()
         stt_model = self.settings.STT_MODEL
-        headers = {"Authorization": f"Bearer {kapso_key}"}
-        async with httpx.AsyncClient() as client:
-            audio = await client.get(f"https://api.kapso.ai/v1/media/{media_id}", headers=headers)
+        if not str(stt_model).strip():
+            raise RuntimeError("STT_MODEL is required for voice transcription")
+        kapso_headers = {"X-API-Key": kapso_key}
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_S) as client:
+            metadata_response = await client.get(
+                KAPSO_MEDIA_URL.format(media_id=media_id),
+                params={"phone_number_id": phone_number_id},
+                headers=kapso_headers,
+            )
+            metadata_response.raise_for_status()
+            metadata = metadata_response.json()
+            metadata = metadata.get("data", metadata) if isinstance(metadata, dict) else {}
+            media_url = (
+                metadata.get("download_url")
+                or metadata.get("url")
+                or metadata.get("media_url")
+            )
+            if not media_url:
+                raise RuntimeError("Kapso media metadata did not include a download URL")
+            # The URL is signed by Kapso; never forward the API key to its host.
+            audio = await client.get(media_url)
             audio.raise_for_status()
             response = await client.post(
-                "https://api.groq.com/openai/v1/audio/transcriptions",
+                GROQ_TRANSCRIPTION_URL,
                 headers={"Authorization": f"Bearer {groq_key}"},
                 files={"file": (f"{media_id}.ogg", audio.content, "audio/ogg")},
                 data={"model": stt_model},

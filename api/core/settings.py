@@ -63,3 +63,21 @@ class Settings(BaseSettings):
             return raw_value
         parts = (part.strip() for part in raw_value.split(LIST_SEPARATOR))
         return {part for part in parts if part}
+
+    @field_validator(
+        "KAPSO_WEBHOOK_SECRET",
+        "KAPSO_API_KEY",
+        "GROQ_API_KEY",
+        "TOKEN_ENCRYPTION_KEY",
+        "OPENAI_API_KEY",
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        mode="before",
+    )
+    @classmethod
+    def blank_secrets_are_unset(cls, raw_value: object) -> object:
+        if isinstance(raw_value, SecretStr):
+            return None if not raw_value.get_secret_value().strip() else raw_value
+        if isinstance(raw_value, str) and not raw_value.strip():
+            return None
+        return raw_value

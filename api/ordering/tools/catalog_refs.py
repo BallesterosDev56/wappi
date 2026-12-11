@@ -41,6 +41,9 @@ class CatalogRefs:
         return ref
 
     def add_store(self, store_id: Any, store_type: str) -> str:
+        for ref, store in self._stores.items():
+            if store.store_id == store_id and store.store_type == store_type:
+                return ref
         ref = self._next(self._stores, "s")
         self._stores[ref] = StoreRef(store_id, store_type)
         return ref
