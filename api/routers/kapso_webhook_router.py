@@ -40,6 +40,14 @@ async def require_valid_kapso_signature(request: Request) -> None:
         raise HTTPException(HTTPStatus.UNAUTHORIZED)
 
 
+# Hands call events to the voice receiver in the background, so the webhook still answers 200 fast.
+def forward_call_events(request: Request, raw_body: bytes) -> None:
+    # 1. Read per request (not at import) so tests can mount their own receiver or none at all.
+    receiver = getattr(request.app.state, "voice_call_receiver", None)
+    if receiver is not None and has_call_changes(raw_body):
+        receiver.schedule(raw_body)
+
+
 # Finds the ingestion service the app was built with, so tests can swap it.
 def get_ingestion_service(request: Request) -> KapsoWebhookIngestionService:
     return request.app.state.kapso_webhook_ingestion_service
@@ -60,7 +68,5 @@ async def receive_kapso_webhook(
     raw_body = await request.body()
     result = await ingestion_service.ingest(raw_body=raw_body, trace_id=read_trace_id(request))
     # 2. Call events go to the receiver in the background (read per request so tests can mount one).
-    receiver = getattr(request.app.state, "voice_call_receiver", None)
-    if receiver is not None and has_call_changes(raw_body):
-        receiver.schedule(raw_body)
+    forward_call_events(request, raw_body)
     return WebhookAck(status=result.outcome)

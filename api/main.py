@@ -20,6 +20,7 @@ from api.auth.link_service import LinkService, unlink_user
 from api.auth.rappi_oauth_client import RappiOAuthClient
 from api.auth.token_cipher import TokenCipher
 from api.channels.whatsapp.kapso_client import KapsoClient
+from api.channels.whatsapp.meta_client import MetaClient
 from api.core.database import build_engine, build_session_factory
 from api.core.settings import Settings
 from api.db_services.auth_db_service import AuthDbService
@@ -34,6 +35,7 @@ from api.ordering.mcp_gateway.streamable_http_transport import StreamableHttpTra
 from api.routers.health_router import health_router
 from api.routers.kapso_webhook_router import kapso_webhook_router
 from api.routers.link_router import link_router
+from api.routers.meta_webhook_router import meta_webhook_router
 from api.routers.voice_local_router import voice_local_router
 from api.services.kapso_webhook_ingestion_service import KapsoWebhookIngestionService
 from api.turns.cleanup import CleanupService
@@ -42,7 +44,7 @@ from api.turns.pre_gate import PreGate
 from api.turns.turn_runner import TurnRunner
 from api.turns.voice_transcriber import GroqWhisperTranscriber
 from api.turns.worker_pool import WorkerPool
-from api.voice.calls_client import KapsoCallsClient
+from api.voice.calls_providers import build_calls_binding, selected_calls_provider
 from api.voice.confirmation import VoiceConfirmationHandler
 from api.voice.launcher import InProcessVoiceSessionLauncher
 from api.voice.local_call import LocalCallService
@@ -62,9 +64,23 @@ logger = logging.getLogger(__name__)
 MCP_ENDPOINT = "https://mcp.rappi.com/mcp"
 STORE_TYPE = "restaurant"
 LOCAL_APP_ENV = "local"
+META_PROVIDER = "meta"
 MAX_TURN_ATTEMPTS = 3
 STALE_CALL_MARGIN_S = 60
 LINKED_OUTCOME = "LINKED"
+ALIGN_PICKS_PROMPT = (
+    "Eres el selector de recomendaciones de un asistente de comida en español.\n"
+    "Lo que pide el usuario: {request}. Presupuesto: {budget}.\n"
+    "Elige hasta 3 productos de la lista que sean de verdad lo que pide: el nombre o la "
+    "descripción del producto deben corresponder al plato, producto o cocina buscados. Los "
+    "gustos, la dieta y el número de personas solo sirven para ordenar entre esos productos.\n"
+    "La lista trae también productos que no son lo pedido: no los elijas para completar. Si "
+    "solo hay uno o dos que sirven, devuelve solo esos; si ninguno sirve, devuelve picks vacío.\n"
+    "Ordena del más adecuado al menos adecuado y usa solo refs de la lista.\n"
+    "reason: una frase corta en español, dirigida al usuario, que diga por qué le sirve; no "
+    "repitas el nombre ni el precio del producto.\n"
+    "Productos: {candidates}"
+)
 SAVE_RAPPI_USER_ID = text("UPDATE users SET rappi_user_id = :rappi_user_id WHERE id = :user_id")
 
 
@@ -160,17 +176,21 @@ def build_graph_deps(settings: Settings, intents: OrderIntentDbService) -> Graph
         prompt = f"Reply with one word (CONFIRM, CHANGE, CANCEL or UNCLEAR) for this answer to an order summary: {user_text}"
         return str((await confirm_model.ainvoke(prompt)).content).strip().upper()
 
-    # The alignment model selects existing candidate refs and explains each choice;
-    # a model failure falls back to no extra picks so callers can handle an empty result.
+    # The alignment model keeps only candidates that really are what the user asked for, with a
+    # short Spanish reason each; a model failure falls back to no picks so callers can handle it.
     async def align_picks(candidates: list, mood: str | None, budget: int | None) -> list:
         if not candidates:
             return []
         try:
             compact = [{"ref": c.ref, "name": c.name, "description": c.description,
                         "price": c.price, "rating": c.rating} for c in candidates]
+            # 1. "mood" carries the search text first, so the model can tell real matches from filler.
             response = await align_structured.ainvoke(
-                f"Elige productos según ánimo {mood or 'cualquiera'} y presupuesto {budget or 'sin límite'}. "
-                f"Devuelve solo refs existentes y una razón breve: {compact}"
+                ALIGN_PICKS_PROMPT.format(
+                    request=mood or "cualquier comida",
+                    budget=budget or "sin límite",
+                    candidates=compact,
+                )
             )
             data = response.model_dump() if hasattr(response, "model_dump") else response
             return data.get("picks", []) if isinstance(data, dict) else []
@@ -202,8 +222,17 @@ def build_graph_deps(settings: Settings, intents: OrderIntentDbService) -> Graph
     )
 
 
-# Builds the Kapso sender, or None when Kapso is not configured (local runs without keys).
+# Builds the WhatsApp sender for the chosen provider, or None when its credentials are missing.
 def build_sender(settings: Settings) -> OutboundSender | None:
+    if settings.WHATSAPP_PROVIDER == META_PROVIDER:
+        if settings.META_GRAPH_ACCESS_TOKEN is None:
+            return None
+        meta = MetaClient(
+            settings.META_GRAPH_ACCESS_TOKEN.get_secret_value(),
+            settings.META_PHONE_NUMBER_ID,
+            settings.META_GRAPH_VERSION,
+        )
+        return OutboundSender(meta, settings.CARD_IMAGES_ENABLED)
     if settings.KAPSO_API_KEY is None:
         return None
     kapso = KapsoClient(settings.KAPSO_API_KEY.get_secret_value(), settings.KAPSO_PHONE_NUMBER_ID)
@@ -242,22 +271,22 @@ def build_prune_checkpoints(checkpointer: AsyncPostgresSaver):
     return prune_checkpoints
 
 
-# Builds the call receiver, or None when Kapso is not configured (no key, no way to answer calls).
+# Builds the call receiver for the selected WhatsApp provider, or None when it is not configured.
 def build_voice_receiver(
     settings: Settings, session_factory, launcher, http_client: httpx.AsyncClient
 ) -> VoiceCallReceiver | None:
-    if settings.KAPSO_API_KEY is None:
+    # 1. The provider registry picks Kapso or Meta; no credentials means no way to answer calls.
+    binding = build_calls_binding(settings, http_client)
+    if binding is None:
         return None
     return VoiceCallReceiver(
-        calls=KapsoCallsClient(
-            settings.KAPSO_API_KEY.get_secret_value(), settings.KAPSO_PHONE_NUMBER_ID, http_client
-        ),
+        calls=binding.client,
         negotiator=SmallWebRTCNegotiator(settings.VOICE_ICE_SERVERS),
         call_sessions=CallSessionDbService(session_factory),
         callers=CallerIdentityDbService(session_factory),
         launcher=launcher,
         allowed_ids=settings.ALLOWED_WA_IDS,
-        phone_number_id=settings.KAPSO_PHONE_NUMBER_ID,
+        phone_number_id=binding.phone_number_id,
         max_concurrent_calls=settings.VOICE_MAX_CONCURRENT_CALLS,
     )
 
@@ -267,7 +296,7 @@ def build_voice_launcher(settings: Settings, wiring: "TurnWiring", sender: Outbo
     # 1. Collect every secret the call needs so a missing one is reported by name, never by value.
     secrets = {
         "TOKEN_ENCRYPTION_KEY": wiring.credentials,
-        "KAPSO_API_KEY": sender,
+        selected_calls_provider(settings).credential_name: sender,
         "DEEPGRAM_API_KEY": settings.DEEPGRAM_API_KEY,
         "OPENAI_API_KEY": settings.OPENAI_API_KEY,
         "LLM_AGENT_MODEL": settings.LLM_AGENT_MODEL,
@@ -376,7 +405,7 @@ def build_application(settings: Settings, *, start_workers: bool = True) -> Fast
     voice_http_client = httpx.AsyncClient()
     voice_receiver = build_voice_receiver(settings, session_factory, launcher, voice_http_client)
     local_enabled = settings.APP_ENV == LOCAL_APP_ENV and settings.VOICE_LOCAL_ENABLED
-    routers = [health_router, kapso_webhook_router, link_router]
+    routers = [health_router, kapso_webhook_router, meta_webhook_router, link_router]
     if local_enabled:
         routers.append(voice_local_router)
     app = create_app(
@@ -428,7 +457,7 @@ class TurnWiring:
     def build_pool(self, checkpointer: AsyncPostgresSaver) -> WorkerPool | None:
         sender = build_sender(self.settings)
         if self.links is None or sender is None:
-            logger.warning("Workers not started: set TOKEN_ENCRYPTION_KEY and KAPSO_API_KEY")
+            logger.warning("Workers not started: set TOKEN_ENCRYPTION_KEY and the WhatsApp provider credentials")
             return None
         missing = []
         for name in ("OPENAI_API_KEY", "GROQ_API_KEY"):

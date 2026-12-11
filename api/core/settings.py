@@ -8,6 +8,7 @@ from api.core.allowlist import allows_everyone, is_allowed
 AppEnvironment = Literal["local", "test"]
 OrderMode = Literal["dry_run", "handoff", "live"]
 TtsProvider = Literal["deepgram", "cartesia"]
+WhatsappProvider = Literal["kapso", "meta"]
 LIVE_ORDER_MODE = "live"
 LIST_SEPARATOR = ","
 DEFAULT_ICE_SERVERS = ["stun:stun.l.google.com:19302"]
@@ -32,6 +33,13 @@ class Settings(BaseSettings):
     # 8. Kapso (WhatsApp) and Rappi OAuth settings; secrets stay None until configured.
     KAPSO_API_KEY: SecretStr | None = None
     KAPSO_PHONE_NUMBER_ID: str = ""
+    # 8b. Which provider sends WhatsApp messages; "meta" talks to the Graph API directly.
+    WHATSAPP_PROVIDER: WhatsappProvider = "kapso"
+    META_GRAPH_ACCESS_TOKEN: SecretStr | None = None
+    META_GRAPH_VERSION: str = "v25.0"
+    META_PHONE_NUMBER_ID: str = ""
+    META_APP_SECRET: SecretStr | None = None
+    META_WEBHOOK_VERIFY_TOKEN: SecretStr | None = None
     RAPPI_CLIENT_ID: str = ""
     TOKEN_ENCRYPTION_KEY: SecretStr | None = None
 
@@ -84,6 +92,9 @@ class Settings(BaseSettings):
     @field_validator(
         "KAPSO_WEBHOOK_SECRET",
         "KAPSO_API_KEY",
+        "META_GRAPH_ACCESS_TOKEN",
+        "META_APP_SECRET",
+        "META_WEBHOOK_VERIFY_TOKEN",
         "GROQ_API_KEY",
         "TOKEN_ENCRYPTION_KEY",
         "OPENAI_API_KEY",

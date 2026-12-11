@@ -4,7 +4,7 @@ from typing import Any
 
 from api.core.allowlist import is_allowed
 from api.voice.call_events import CallEvent, extract_call_events
-from api.voice.calls_client import KapsoCallError, filter_answer_sdp
+from api.voice.calls_client import CallActionError, CallsClient, filter_answer_sdp
 from api.voice.session_contracts import (
     MediaNegotiator,
     NegotiatedMedia,
@@ -35,7 +35,7 @@ class VoiceCallReceiver:
     def __init__(
         self,
         *,
-        calls: Any,
+        calls: CallsClient,
         negotiator: MediaNegotiator,
         call_sessions: Any,
         callers: Any,
@@ -129,8 +129,9 @@ class VoiceCallReceiver:
             user_id = await self._callers.resolve_caller(bsuid=event.bsuid, wa_id=event.wa_id)
             await self._call_sessions.mark_active(event.call_id, user_id=user_id)
             await self.launcher.launch(self._build_call(event, user_id, media))
-        except KapsoCallError as error:
-            logger.warning("Kapso refused: call_id=%s code=%s", event.call_id, error.code)
+        except CallActionError as error:
+            # 1. The error text only holds safe diagnostics (codes, trace ids), never secrets.
+            logger.warning("Calls API refused: call_id=%s detail=%s", event.call_id, error)
             await self._release(media)
             if error.code in GONE_CODES:
                 await self._call_sessions.mark_ended(event.call_id, error.code)

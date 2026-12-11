@@ -8,6 +8,23 @@ from api.auth.link_service import is_callback_url
 from api.core.allowlist import is_allowed
 from api.db_services.inbound_message_db_service import ClaimedMessage
 
+# --- CONSTANTS ----------------------------------------------------------------
+
+# Rappi only redirects to localhost, so the user has to paste that page's address back here.
+LINK_REPLY_TEMPLATE = (
+    "Vincula tu cuenta aquí: {link}\n\n"
+    "1. Ábrelo en el navegador de tu teléfono e inicia sesión en Rappi.\n"
+    "2. Al final verás una página que no carga (127.0.0.1). Es normal.\n"
+    "3. Copia la dirección completa de esa página y pégala en este chat.\n"
+    "El enlace sirve una vez y vence en 10 minutos."
+)
+LINKED_REPLY = "¡Listo! Tu cuenta de Rappi quedó vinculada. ¿Qué quieres pedir?"
+INVALID_LINK_REPLY = (
+    "No pude vincular tu cuenta: ese enlace ya se usó, venció o no es de este chat. "
+    "Escríbeme cualquier mensaje y te mando uno nuevo."
+)
+AUTH_OUTCOME_REPLIES = {"LINKED": LINKED_REPLY, "INVALID": INVALID_LINK_REPLY}
+
 
 @dataclass(frozen=True)
 class GateDecision:
@@ -56,7 +73,8 @@ class PreGate:
             if is_callback_url(body):
                 result = await self.links.complete_from_pasted_url(claimed.user_id, body)
                 await self.inbound.clear_payload(claimed.id)
-                return GateDecision("AUTH_REPLY", reply=result)
+                reply = AUTH_OUTCOME_REPLIES.get(result, INVALID_LINK_REPLY)
+                return GateDecision("AUTH_REPLY", reply=reply)
             if body.strip().casefold() == "desvincular":
                 await self.unlink(claimed.user_id)
                 return GateDecision("UNLINKED", reply="Tu cuenta fue desvinculada.")
@@ -64,7 +82,7 @@ class PreGate:
         token = await self.credentials.get_access_token(claimed.user_id)
         if token is None:
             link = await self.links.create_link(claimed.user_id)
-            return GateDecision("AUTH_REPLY", reply=f"Vincula tu cuenta aquí: {link}")
+            return GateDecision("AUTH_REPLY", reply=LINK_REPLY_TEMPLATE.format(link=link))
 
         if message_type == "audio":
             media_id = str((payload.get("audio") or {}).get("id") or "")

@@ -30,11 +30,12 @@ GROUP_KEYWORDS = (
 # --- MODELS -------------------------------------------------------------------
 
 
-# A pick that survived validation: a real candidate plus the reason the LLM gave.
+# A pick that survived validation: a real candidate, the LLM's reason, and whether the LLM chose it.
 @dataclass(frozen=True)
 class ValidatedPick:
     candidate: Candidate
     reason: str
+    aligned: bool = True
 
 
 # User-level preferences and context used to personalize deterministic ranking.
@@ -111,6 +112,7 @@ def validate_picks(
         key=lambda candidate: personalization_score(candidate, context),
         reverse=True,
     )
+    # 3. Fill-ins are flagged so callers never present them as what the user asked for.
     for candidate in remaining[: max(0, min_picks - len(validated))]:
-        validated.append(ValidatedPick(candidate, ""))
+        validated.append(ValidatedPick(candidate, "", aligned=False))
     return validated
