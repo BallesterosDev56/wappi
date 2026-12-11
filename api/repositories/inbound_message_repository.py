@@ -71,6 +71,18 @@ MARK_FAILED_ATTEMPT = text(
     """
 )
 
+COUNT_RECENT = text(
+    """
+    SELECT count(*)
+    FROM inbound_messages
+    WHERE user_id = :user_id
+      AND id <= :up_to_id
+      AND received_at >= now() - make_interval(secs => :window_s)
+    """
+)
+
+CLEAR_PAYLOAD = text("UPDATE inbound_messages SET payload = NULL WHERE id = :message_id")
+
 
 # --- QUERIES ------------------------------------------------------------------
 
@@ -141,3 +153,17 @@ async def mark_message_failed_attempt(
             "backoff_base_s": backoff_base_s,
         },
     )
+
+
+async def count_recent_messages(
+    session: AsyncSession, *, user_id: uuid.UUID, up_to_id: int, window_s: int
+) -> int:
+    result = await session.execute(
+        COUNT_RECENT,
+        {"user_id": user_id, "up_to_id": up_to_id, "window_s": window_s},
+    )
+    return int(result.scalar_one())
+
+
+async def clear_message_payload(session: AsyncSession, message_id: int) -> None:
+    await session.execute(CLEAR_PAYLOAD, {"message_id": message_id})
