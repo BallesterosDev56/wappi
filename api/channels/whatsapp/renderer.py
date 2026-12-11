@@ -99,11 +99,10 @@ def _render_order_summary(summary: OrderSummary, wa_id: str) -> dict:
     return _text_message(wa_id, "\n".join(lines))
 
 
-# Caps the whole outbound at MAX_MESSAGES, always keeping a trailing choice list so the user can answer.
+# Caps the whole outbound at MAX_MESSAGES, keeping a trailing choice list so the user can answer.
 def _cap_messages(messages: list[dict]) -> list[dict]:
     if len(messages) <= MAX_MESSAGES:
-        # 3. A recommendation never exceeds MAX_MESSAGES, extra Text/Link parts are dropped.
-    return _cap_messages(messages)
+        return messages
     if messages[-1]["type"] == "interactive":
         return [*messages[: MAX_MESSAGES - 1], messages[-1]]
     return messages[:MAX_MESSAGES]
