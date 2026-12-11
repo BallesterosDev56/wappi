@@ -271,7 +271,7 @@ async def test_payment_link_goes_to_chat_only(
 
 
 # The tools become Pipecat FunctionSchemas with the same names and argument schemas.
-def test_tools_schema_for_pipecat(runner: Any) -> None:
+async def test_tools_schema_for_pipecat(runner: Any) -> None:
     from pipecat.adapters.schemas.tools_schema import ToolsSchema
 
     from api.voice.media.pipecat_tools import build_tools_schema

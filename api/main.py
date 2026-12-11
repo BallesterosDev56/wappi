@@ -23,6 +23,8 @@ from api.channels.whatsapp.kapso_client import KapsoClient
 from api.core.database import build_engine, build_session_factory
 from api.core.settings import Settings
 from api.db_services.auth_db_service import AuthDbService
+from api.db_services.call_session_db_service import CallSessionDbService
+from api.db_services.caller_identity_db_service import CallerIdentityDbService
 from api.db_services.inbound_message_db_service import ClaimedMessage, InboundMessageDbService
 from api.db_services.order_intent_db_service import OrderIntentDbService
 from api.ordering.confirmation import OrderConfirmationService
@@ -38,6 +40,10 @@ from api.turns.pre_gate import PreGate
 from api.turns.turn_runner import TurnRunner
 from api.turns.voice_transcriber import GroqWhisperTranscriber
 from api.turns.worker_pool import WorkerPool
+from api.voice.calls_client import KapsoCallsClient
+from api.voice.media.webrtc_negotiator import SmallWebRTCNegotiator
+from api.voice.receiver import VoiceCallReceiver
+from api.voice.session_contracts import UnavailableVoiceLauncher
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +52,7 @@ logger = logging.getLogger(__name__)
 MCP_ENDPOINT = "https://mcp.rappi.com/mcp"
 STORE_TYPE = "restaurant"
 MAX_TURN_ATTEMPTS = 3
+STALE_CALL_MARGIN_S = 60
 LINKED_OUTCOME = "LINKED"
 SAVE_RAPPI_USER_ID = text("UPDATE users SET rappi_user_id = :rappi_user_id WHERE id = :user_id")
 
@@ -224,6 +231,26 @@ def build_prune_checkpoints(checkpointer: AsyncPostgresSaver):
     return prune_checkpoints
 
 
+# Builds the call receiver, or None when Kapso is not configured (no key, no way to answer calls).
+def build_voice_receiver(
+    settings: Settings, session_factory, launcher, http_client: httpx.AsyncClient
+) -> VoiceCallReceiver | None:
+    if settings.KAPSO_API_KEY is None:
+        return None
+    return VoiceCallReceiver(
+        calls=KapsoCallsClient(
+            settings.KAPSO_API_KEY.get_secret_value(), settings.KAPSO_PHONE_NUMBER_ID, http_client
+        ),
+        negotiator=SmallWebRTCNegotiator(settings.VOICE_ICE_SERVERS),
+        call_sessions=CallSessionDbService(session_factory),
+        callers=CallerIdentityDbService(session_factory),
+        launcher=launcher,
+        allowed_ids=settings.ALLOWED_WA_IDS,
+        phone_number_id=settings.KAPSO_PHONE_NUMBER_ID,
+        max_concurrent_calls=settings.VOICE_MAX_CONCURRENT_CALLS,
+    )
+
+
 # --- APPLICATION --------------------------------------------------------------
 
 
@@ -235,11 +262,16 @@ def build_application(settings: Settings, *, start_workers: bool = True) -> Fast
     inbound_messages = InboundMessageDbService(session_factory)
     wiring = TurnWiring(settings, session_factory, inbound_messages)
 
+    launcher = UnavailableVoiceLauncher()
+    voice_http_client = httpx.AsyncClient()
+    voice_receiver = build_voice_receiver(settings, session_factory, launcher, voice_http_client)
     app = create_app(
         settings=settings,
         routers=[health_router, kapso_webhook_router, link_router],
-        lifespan=build_lifespan(engine, wiring, start_workers),
+        lifespan=build_lifespan(engine, wiring, start_workers, voice_receiver, voice_http_client),
     )
+    app.state.voice_launcher = launcher
+    app.state.voice_call_receiver = voice_receiver
     # 2. The router reads the service from app.state, so tests can replace it without patching.
     app.state.kapso_webhook_ingestion_service = KapsoWebhookIngestionService(inbound_messages)
     cipher = TokenCipher(settings.TOKEN_ENCRYPTION_KEY.get_secret_value()) if settings.TOKEN_ENCRYPTION_KEY else None
@@ -318,7 +350,13 @@ class TurnWiring:
 
 
 # Makes the lifespan that runs the worker pool (if asked) and always releases the engine.
-def build_lifespan(engine: AsyncEngine, wiring: TurnWiring, start_workers: bool):
+def build_lifespan(
+    engine: AsyncEngine,
+    wiring: TurnWiring,
+    start_workers: bool,
+    voice_receiver: VoiceCallReceiver | None = None,
+    voice_http_client: httpx.AsyncClient | None = None,
+):
     # Opens the checkpointer, starts the workers on boot, and stops everything on shutdown.
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -339,6 +377,8 @@ def build_lifespan(engine: AsyncEngine, wiring: TurnWiring, start_workers: bool)
                     auth=AuthDbService(wiring.session_factory),
                     inbound=wiring.inbound_messages,
                     prune_checkpoints=prune_checkpoints,
+                    call_sessions=CallSessionDbService(wiring.session_factory),
+                    stale_call_after_s=wiring.settings.VOICE_MAX_CALL_SECONDS + STALE_CALL_MARGIN_S,
                 )
 
                 async def cleanup_loop() -> None:
@@ -358,6 +398,11 @@ def build_lifespan(engine: AsyncEngine, wiring: TurnWiring, start_workers: bool)
                     if pool:
                         await pool.stop()
         finally:
+            # Let in-flight call webhooks finish before the HTTP client and the engine go away.
+            if voice_receiver is not None:
+                await voice_receiver.drain()
+            if voice_http_client is not None:
+                await voice_http_client.aclose()
             await engine.dispose()
 
     return lifespan
