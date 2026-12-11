@@ -50,6 +50,7 @@ from api.ordering.tools import CatalogRefs
 MAX_TOOL_CALLS_PER_TURN = 6
 CONTEXT_MAX_AGE_SECONDS = 30 * 60
 UNKNOWN_ORDER_STATUS = "desconocido"
+NEUTRAL_ADDRESS_LABEL = "Dirección"
 ADDRESS_REPLY_PATTERN = re.compile(r"^addr:(a\d+)$")
 ORDER_MODE_DEFAULT = "dry_run"
 STORE_TYPE = "restaurant"
@@ -164,8 +165,10 @@ def build_user_context(
     refs = CatalogRefs.from_dict({**previous_refs, "addresses": {}})
     labels: list[str] = []
     for address in addresses.get("addresses") or []:
-        ref = refs.add_address(address["id"], address.get("tag") or address.get("address", ""))
-        labels.append(f"{address.get('tag') or address.get('address', '')} · {ref}")
+        # The postal address is never a label; untagged addresses get a neutral name.
+        name = address.get("tag") or NEUTRAL_ADDRESS_LABEL
+        ref = refs.add_address(address["id"], name)
+        labels.append(f"{name} · {ref}")
     profile = build_taste_profile(preferences, history, {})
     user_context = {
         "loaded_at": time.time(),
