@@ -1,3 +1,4 @@
+import logging
 import time
 from collections.abc import Awaitable, Callable
 
@@ -12,6 +13,8 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 # --- CONSTANTS ----------------------------------------------------------------
+
+logger = logging.getLogger(__name__)
 
 MS_PER_SECOND = 1000
 
@@ -74,4 +77,9 @@ class TurnLatencyRecorder(FrameProcessor):
         if started_at is None:
             return
         self._user_stopped_at = None
-        await self._record(int((time.monotonic() - started_at) * MS_PER_SECOND))
+        latency_ms = int((time.monotonic() - started_at) * MS_PER_SECOND)
+        try:
+            await self._record(latency_ms)
+        except Exception as error:
+            # A failed metric write must never break the call, so only the error type is logged.
+            logger.warning("Turn latency record failed: error=%s", type(error).__name__)

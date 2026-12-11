@@ -68,11 +68,15 @@ class PipecatVoiceMedia:
 
     # Speaks a fixed phrase; the first call also brings the pipeline up so the greeting is heard.
     async def say(self, text: str) -> None:
+        if self._closed:
+            return
         worker = self._ensure_running()
         await worker.queue_frame(TTSSpeakFrame(text))
 
     # Gives the pipeline its tools and gate, then waits until the caller disconnects.
     async def converse(self, conversation: VoiceConversation) -> str:
+        if self._closed:
+            return USER_HANGUP
         self._ensure_running()
         self._attach(conversation)
         # 1. Shield the wait so a time-cap cancel cannot kill the pipeline before the goodbye.
@@ -92,6 +96,8 @@ class PipecatVoiceMedia:
     def _ensure_running(self) -> PipelineWorker:
         if self._worker is not None:
             return self._worker
+        if self._closed:
+            raise RuntimeError("media is closed")
         transport = self._build_transport()
         self._context = LLMContext(messages=[{"role": SYSTEM_ROLE, "content": self._system_prompt}])
         self._llm = OpenAILLMService(

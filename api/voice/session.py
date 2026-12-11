@@ -94,6 +94,8 @@ class VoiceSession:
         await self._safe_metric(
             self._metrics.record_call_started(user_id=self._call.user_id, source=self._call.source)
         )
+        if self._stop_reason:
+            return self._stop_reason
         token = await self._credentials.get_access_token(self._call.user_id)
         if token is None:
             return await self._handle_unlinked()
@@ -110,7 +112,11 @@ class VoiceSession:
     # Greets, builds the conversation and runs it until hang-up or the time cap.
     async def _handle_linked(self) -> str:
         await self._media.say(phrases.GREETING_PHRASE)
+        if self._stop_reason:
+            return self._stop_reason
         conversation = await self._build_conversation(self._call)
+        if self._stop_reason:
+            return self._stop_reason
         try:
             return await asyncio.wait_for(
                 self._media.converse(conversation), timeout=self._max_call_seconds

@@ -269,6 +269,7 @@ def build_voice_launcher(settings: Settings, wiring: "TurnWiring", sender: Outbo
         "OPENAI_API_KEY": settings.OPENAI_API_KEY,
         "LLM_AGENT_MODEL": settings.LLM_AGENT_MODEL,
         "GROQ_API_KEY": settings.GROQ_API_KEY,
+        "LLM_CONFIRM_MODEL": settings.LLM_CONFIRM_MODEL,
     }
     if settings.VOICE_TTS_PROVIDER == "cartesia":
         secrets["CARTESIA_API_KEY"] = settings.CARTESIA_API_KEY
@@ -374,7 +375,9 @@ def build_application(settings: Settings, *, start_workers: bool = True) -> Fast
     app = create_app(
         settings=settings,
         routers=[health_router, kapso_webhook_router, link_router],
-        lifespan=build_lifespan(engine, wiring, start_workers, voice_receiver, voice_http_client),
+        lifespan=build_lifespan(
+            engine, wiring, start_workers, voice_receiver, voice_http_client, launcher
+        ),
     )
     app.state.voice_launcher = launcher
     app.state.voice_call_receiver = voice_receiver
@@ -460,6 +463,7 @@ def build_lifespan(
     start_workers: bool,
     voice_receiver: VoiceCallReceiver | None = None,
     voice_http_client: httpx.AsyncClient | None = None,
+    voice_launcher=None,
 ):
     # Opens the checkpointer, starts the workers on boot, and stops everything on shutdown.
     @asynccontextmanager
@@ -505,6 +509,10 @@ def build_lifespan(
             # Let in-flight call webhooks finish before the HTTP client and the engine go away.
             if voice_receiver is not None:
                 await voice_receiver.drain()
+            # Running calls finish and record their end before the engine goes away.
+            drain_launcher = getattr(voice_launcher, "drain", None)
+            if drain_launcher is not None:
+                await drain_launcher()
             if voice_http_client is not None:
                 await voice_http_client.aclose()
             await engine.dispose()
