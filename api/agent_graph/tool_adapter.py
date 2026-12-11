@@ -53,20 +53,34 @@ def format_tool_error(error: Exception) -> str:
     return TOOL_ERROR_TEXT.format(error=type(error).__name__)
 
 
+# Reads the coordinates of the chosen address from the MCP, so they never live in the state.
+async def read_address_coordinates(gateway: Any, address_id: Any) -> tuple[Any, Any]:
+    if address_id is None:
+        return None, None
+    answer = await gateway.call("get_user_addresses", {})
+    for address in answer.get("addresses") or (answer.get("data") or {}).get("addresses") or []:
+        if address.get("id") == address_id:
+            return address.get("lat"), address.get("lng")
+    return None, None
+
+
 # Builds the ToolContext of one tool call from the checkpointed state and the per-turn config.
 def build_tool_context(
-    state: dict[str, Any], configurable: dict[str, Any], recorder: RecordingConfirmation, deps: Any
+    state: dict[str, Any],
+    configurable: dict[str, Any],
+    recorder: RecordingConfirmation,
+    deps: Any,
+    coordinates: tuple[Any, Any],
 ) -> ToolContext:
     slots = state.get("session_slots") or {}
     user_context = state.get("user_context") or {}
     address_id = slots.get("address_id")
-    coordinates = (user_context.get("address_coordinates") or {}).get(str(address_id), {})
     return ToolContext(
         gateway=configurable["gateway"],
         user_id=configurable["user_id"],
         address_id=address_id,
-        lat=coordinates.get("lat"),
-        lng=coordinates.get("lng"),
+        lat=coordinates[0],
+        lng=coordinates[1],
         store_type=STORE_TYPE,
         catalog_refs=CatalogRefs.from_dict(state.get("catalog_refs") or {}),
         allergies=list(user_context.get("allergies") or []),
@@ -166,7 +180,13 @@ class ToolsNode:
             parsed = spec.args_schema(**call["args"])
             # 3. Wrap confirmation so request_order_confirmation leaves its Proposal behind.
             recorder = RecordingConfirmation(config["configurable"]["confirmation"])
-            context = build_tool_context(state, config["configurable"], recorder, self._deps)
+            address_id = (state.get("session_slots") or {}).get("address_id")
+            coordinates = await read_address_coordinates(
+                config["configurable"]["gateway"], address_id
+            )
+            context = build_tool_context(
+                state, config["configurable"], recorder, self._deps, coordinates
+            )
             result = await spec.run(context, parsed)
         except Exception as error:  # noqa: BLE001 - any tool failure must reach the model as text
             return _error_update(call, error)

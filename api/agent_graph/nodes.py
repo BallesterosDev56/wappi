@@ -49,6 +49,7 @@ from api.ordering.tools import CatalogRefs
 
 MAX_TOOL_CALLS_PER_TURN = 6
 CONTEXT_MAX_AGE_SECONDS = 30 * 60
+UNKNOWN_ORDER_STATUS = "desconocido"
 ADDRESS_REPLY_PATTERN = re.compile(r"^addr:(a\d+)$")
 ORDER_MODE_DEFAULT = "dry_run"
 STORE_TYPE = "restaurant"
@@ -149,6 +150,12 @@ def active_address_id(whoami: dict[str, Any], addresses: dict[str, Any]) -> Any:
     return active.get("id") if active else None
 
 
+# Readable status of one get_order_status answer, with no ids or delivery code.
+def order_status_label(answer: dict[str, Any]) -> str:
+    body = answer.get("data") or answer
+    return str(body.get("status_label") or body.get("order_status") or UNKNOWN_ORDER_STATUS)
+
+
 # Builds user_context and the address refs from the five parallel reads, with no private ids.
 def build_user_context(
     reads: tuple[dict[str, Any], ...], previous_refs: dict[str, Any]
@@ -156,20 +163,13 @@ def build_user_context(
     whoami, addresses, preferences, payments, history = reads
     refs = CatalogRefs.from_dict({**previous_refs, "addresses": {}})
     labels: list[str] = []
-    coordinates: dict[str, Any] = {}
     for address in addresses.get("addresses") or []:
         ref = refs.add_address(address["id"], address.get("tag") or address.get("address", ""))
         labels.append(f"{address.get('tag') or address.get('address', '')} · {ref}")
-        coordinates[str(address["id"])] = {
-            "lat": address.get("lat"),
-            "lng": address.get("lng"),
-            "text": address.get("address", ""),
-        }
     profile = build_taste_profile(preferences, history, {})
     user_context = {
         "loaded_at": time.time(),
         "addresses": labels,
-        "address_coordinates": coordinates,
         "has_payment_method": bool(listed(payments, "payment_methods")),
         "taste": profile["taste"],
         "allergies": profile["constraints"]["allergies"],
@@ -261,9 +261,27 @@ class AgentNodes:
             slots["address_id"], label, message = picked
             update["messages"] = [message]
             update["notice"] = f"El usuario eligió la dirección {label}."
+        # 4. Every turn, in-flight orders get their status refreshed; only the label is kept.
+        order_statuses = await self.read_order_statuses(config["configurable"]["gateway"])
+        context = dict(update.get("user_context") or user_context)
+        context["order_statuses"] = order_statuses
+        update["user_context"] = context
         update["session_slots"] = slots
         goto = "agent" if slots.get("address_id") else "ask_address"
         return Command(update=update, goto=goto)
+
+    # Reads the status label of each in-flight order; ids and delivery codes are never kept.
+    async def read_order_statuses(self, gateway: Any) -> list[str]:
+        # 1. get_active_orders lists the orders placed recently that are still running.
+        active = await gateway.call("get_active_orders", {})
+        order_ids = [order.get("order_id") for order in listed(active, "active_orders")]
+        order_ids = [order_id for order_id in order_ids if order_id is not None]
+        # 2. get_order_status gives the fresh state of each one, read in parallel.
+        answers = await asyncio.gather(
+            *(gateway.call("get_order_status", {"order_id": order_id}) for order_id in order_ids)
+        )
+        # 3. Only the readable label goes to the state, nothing that identifies the order.
+        return [order_status_label(answer) for answer in answers]
 
     # Resolves an "addr:aN" reply to (address id, label, rewritten message), or None.
     def address_pick(
@@ -282,15 +300,7 @@ class AgentNodes:
         addresses = (state.get("catalog_refs") or {}).get("addresses") or {}
         if not addresses:
             return reply_update([Text(body=NO_ADDRESSES_TEXT)], NO_ADDRESSES_TEXT)
-        coordinates = (state.get("user_context") or {}).get("address_coordinates") or {}
-        rows = [
-            ChoiceRow(
-                ref=ref,
-                title=address["label"],
-                description=coordinates.get(str(address["address_id"]), {}).get("text", ""),
-            )
-            for ref, address in addresses.items()
-        ]
+        rows = [ChoiceRow(ref=ref, title=address["label"]) for ref, address in addresses.items()]
         part = ChoiceList(kind="addr", body=ASK_ADDRESS_TEXT, rows=rows)
         return reply_update([part], ASK_ADDRESS_TEXT)
 

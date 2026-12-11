@@ -52,6 +52,8 @@ def build_system_prompt(
     lines = [AGENT_SYSTEM_PROMPT]
     if user_context.get("addresses"):
         lines.append("Direcciones: " + ", ".join(user_context["addresses"]))
+    if user_context.get("order_statuses"):
+        lines.append("Pedidos en curso: " + ", ".join(user_context["order_statuses"]))
     lines.append(
         f"Tiene método de pago: {'sí' if user_context.get('has_payment_method') else 'no'}"
     )
