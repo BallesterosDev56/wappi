@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from api.auth.link_service import is_callback_url
+from api.core.allowlist import is_allowed
 from api.db_services.inbound_message_db_service import ClaimedMessage
 
 
@@ -37,7 +38,7 @@ class PreGate:
         self.max_messages_per_minute = max_messages_per_minute
 
     async def evaluate(self, claimed: ClaimedMessage) -> GateDecision:
-        if claimed.wa_id not in self.allowed_wa_ids:
+        if not is_allowed([claimed.wa_id], self.allowed_wa_ids):
             return GateDecision("IGNORE")
 
         count = await self.inbound.count_recent(claimed.user_id, claimed.id, 60)

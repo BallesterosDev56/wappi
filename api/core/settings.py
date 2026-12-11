@@ -3,9 +3,12 @@ from typing import Annotated, Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from api.core.allowlist import allows_everyone
+
 AppEnvironment = Literal["local", "test"]
 OrderMode = Literal["dry_run", "handoff", "live"]
 TtsProvider = Literal["deepgram", "cartesia"]
+LIVE_ORDER_MODE = "live"
 LIST_SEPARATOR = ","
 DEFAULT_ICE_SERVERS = ["stun:stun.l.google.com:19302"]
 
@@ -97,6 +100,14 @@ class Settings(BaseSettings):
         if isinstance(raw_value, str) and not raw_value.strip():
             return None
         return raw_value
+
+    # Refuses to boot with the bot open to everybody while orders can charge real money.
+    @model_validator(mode="after")
+    def check_open_allowlist_is_not_live(self) -> "Settings":
+        # 1. Only the "live" order mode spends real money, so only that combination is blocked.
+        if allows_everyone(self.ALLOWED_WA_IDS) and self.ORDER_MODE == LIVE_ORDER_MODE:
+            raise ValueError("ALLOWED_WA_IDS='*' is not allowed when ORDER_MODE is live")
+        return self
 
     # Refuses to boot with a half-configured voice setup; messages never include the phone number.
     @model_validator(mode="after")
