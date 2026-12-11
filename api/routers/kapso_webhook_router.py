@@ -11,6 +11,7 @@ from api.services.kapso_webhook_ingestion_service import (
     IngestionOutcome,
     KapsoWebhookIngestionService,
 )
+from api.voice.call_events import has_call_changes
 
 # --- CONSTANTS ----------------------------------------------------------------
 
@@ -58,4 +59,8 @@ async def receive_kapso_webhook(
     # 1. The signature dependency already read and cached the body, so these are the same bytes.
     raw_body = await request.body()
     result = await ingestion_service.ingest(raw_body=raw_body, trace_id=read_trace_id(request))
+    # 2. Call events go to the receiver in the background (read per request so tests can mount one).
+    receiver = getattr(request.app.state, "voice_call_receiver", None)
+    if receiver is not None and has_call_changes(raw_body):
+        receiver.schedule(raw_body)
     return WebhookAck(status=result.outcome)
