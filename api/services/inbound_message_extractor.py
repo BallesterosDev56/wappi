@@ -19,6 +19,10 @@ LIST_REPLY_TYPE = "list_reply"
 TEXT_KIND = "text"
 AUDIO_KIND = "audio"
 LIST_REPLY_KIND = "list_reply"
+KAPSO_MESSAGE_FIELD = "message"
+KAPSO_METADATA_FIELD = "kapso"
+KAPSO_DIRECTION_FIELD = "direction"
+KAPSO_INBOUND_DIRECTION = "inbound"
 
 
 # --- MODELS -------------------------------------------------------------------
@@ -60,17 +64,31 @@ def to_extracted_message(raw_message: dict[str, Any]) -> ExtractedMessage | None
     return ExtractedMessage(message.id, wa_id, channel, kind, raw_message)
 
 
-# --- EXTRACTOR ----------------------------------------------------------------
+# --- EXTRACTORS ---------------------------------------------------------------
 
 
-# Reads the raw webhook body and returns its inbound messages; statuses and bad shapes give [].
-def extract_inbound_messages(raw_body: bytes) -> list[ExtractedMessage]:
+# Reads a Kapso payload v2 ({"message": {...}}); returns None when the body is not that shape.
+def extract_kapso_messages(raw_payload: Any) -> list[ExtractedMessage] | None:
+    if not isinstance(raw_payload, dict):
+        return None
+    raw_message = raw_payload.get(KAPSO_MESSAGE_FIELD)
+    if not isinstance(raw_message, dict):
+        return None
+    # 1. Kapso also posts our own outbound messages; answering those would loop forever.
+    kapso_metadata = raw_message.get(KAPSO_METADATA_FIELD) or {}
+    if kapso_metadata.get(KAPSO_DIRECTION_FIELD) != KAPSO_INBOUND_DIRECTION:
+        return []
+    item = to_extracted_message(raw_message)
+    return [item] if item is not None else []
+
+
+# Reads a Meta payload forwarded untouched; statuses and bad shapes give [].
+def extract_meta_messages(raw_payload: Any) -> list[ExtractedMessage]:
     # 1. The signature already passed, so a bad body is a sender bug; retrying cannot fix it.
     try:
-        raw_payload = json.loads(raw_body)
         MetaWebhookPayload.model_validate(raw_payload)
-    except (ValueError, ValidationError):
-        logger.warning("Webhook body is not a valid Meta payload; ignoring it")
+    except ValidationError:
+        logger.warning("Webhook body is neither a Kapso v2 nor a Meta payload; ignoring it")
         return []
 
     extracted: list[ExtractedMessage] = []
@@ -84,3 +102,16 @@ def extract_inbound_messages(raw_body: bytes) -> list[ExtractedMessage]:
                 if item is not None:
                     extracted.append(item)
     return extracted
+
+
+# Reads the raw webhook body: Kapso v2 is the primary flow and the Meta payload is the fallback.
+def extract_inbound_messages(raw_body: bytes) -> list[ExtractedMessage]:
+    try:
+        raw_payload = json.loads(raw_body)
+    except ValueError:
+        logger.warning("Webhook body is not valid JSON; ignoring it")
+        return []
+    kapso_messages = extract_kapso_messages(raw_payload)
+    if kapso_messages is not None:
+        return kapso_messages
+    return extract_meta_messages(raw_payload)
