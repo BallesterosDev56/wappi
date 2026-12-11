@@ -27,6 +27,7 @@ from api.db_services.call_session_db_service import CallSessionDbService
 from api.db_services.caller_identity_db_service import CallerIdentityDbService
 from api.db_services.inbound_message_db_service import ClaimedMessage, InboundMessageDbService
 from api.db_services.order_intent_db_service import OrderIntentDbService
+from api.db_services.voice_event_db_service import VoiceEventDbService
 from api.ordering.confirmation import OrderConfirmationService
 from api.ordering.mcp_gateway.gateway import McpGateway
 from api.ordering.mcp_gateway.streamable_http_transport import StreamableHttpTransport
@@ -41,9 +42,16 @@ from api.turns.turn_runner import TurnRunner
 from api.turns.voice_transcriber import GroqWhisperTranscriber
 from api.turns.worker_pool import WorkerPool
 from api.voice.calls_client import KapsoCallsClient
+from api.voice.confirmation import VoiceConfirmationHandler
+from api.voice.launcher import InProcessVoiceSessionLauncher
+from api.voice.media.pipecat_media import PipecatVoiceMedia
 from api.voice.media.webrtc_negotiator import SmallWebRTCNegotiator
+from api.voice.metrics import VoiceMetricsService
+from api.voice.prompts import VOICE_SYSTEM_PROMPT
 from api.voice.receiver import VoiceCallReceiver
+from api.voice.session import VoiceConversation, VoiceSession
 from api.voice.session_contracts import UnavailableVoiceLauncher
+from api.voice.tool_runner import VoiceToolRunner
 
 logger = logging.getLogger(__name__)
 
@@ -251,6 +259,101 @@ def build_voice_receiver(
     )
 
 
+# Builds the real session launcher, or the unavailable one when a key the voice stack needs is missing.
+def build_voice_launcher(settings: Settings, wiring: "TurnWiring", sender: OutboundSender | None):
+    # 1. Collect every secret the call needs so a missing one is reported by name, never by value.
+    secrets = {
+        "TOKEN_ENCRYPTION_KEY": wiring.credentials,
+        "KAPSO_API_KEY": sender,
+        "DEEPGRAM_API_KEY": settings.DEEPGRAM_API_KEY,
+        "OPENAI_API_KEY": settings.OPENAI_API_KEY,
+        "LLM_AGENT_MODEL": settings.LLM_AGENT_MODEL,
+        "GROQ_API_KEY": settings.GROQ_API_KEY,
+        "LLM_CONFIRM_MODEL": settings.LLM_CONFIRM_MODEL,
+    }
+    if settings.VOICE_TTS_PROVIDER == "cartesia":
+        secrets["CARTESIA_API_KEY"] = settings.CARTESIA_API_KEY
+    missing = [name for name, value in secrets.items() if not value]
+    if missing:
+        logger.warning("Voice calls unavailable: set %s", ", ".join(missing))
+        return UnavailableVoiceLauncher()
+    # 2. Everything below is built once and shared by every call.
+    metrics = VoiceMetricsService(VoiceEventDbService(wiring.session_factory))
+    gateway_for = build_gateway_factory(settings, wiring.credentials)
+    graph_deps = build_graph_deps(settings, wiring.intents)
+    confirmation_voice = VoiceConfirmationHandler(
+        intents=wiring.intents, sender=sender, label_confirmation=graph_deps.label_confirmation
+    )
+
+    # Builds the per-call conversation: the caller's own gateway, tools, confirmation gate and latency sink.
+    async def build_conversation(call) -> VoiceConversation:
+        gateway = await gateway_for(call.user_id)
+        confirmation = OrderConfirmationService(
+            intents=wiring.intents,
+            gateway=gateway,
+            order_mode=settings.ORDER_MODE,
+            max_total=settings.ORDER_MAX_TOTAL,
+            max_per_day=settings.ORDER_MAX_PER_DAY,
+        )
+        runner = VoiceToolRunner(
+            gateway=gateway,
+            user_id=call.user_id,
+            chat_id=call.chat_id,
+            confirmation=confirmation,
+            confirmation_voice=confirmation_voice,
+            sender=sender,
+            align_picks=graph_deps.align_picks,
+            map_mood=graph_deps.map_mood,
+        )
+
+        # Lets a PENDING intent be answered by code, so the transcript never reaches the LLM.
+        async def decide(transcript: str) -> str | None:
+            return await confirmation_voice.handle_transcript(
+                user_id=call.user_id,
+                wa_id=call.chat_id,
+                transcript=transcript,
+                confirmation=confirmation,
+            )
+
+        # Records how long the bot took to start answering, with no transcript or phone in it.
+        async def record_latency(latency_ms: int) -> None:
+            await metrics.record_turn(user_id=call.user_id, latency_ms=latency_ms)
+
+        return VoiceConversation(tool_runner=runner, decide=decide, record_latency=record_latency)
+
+    # Builds the session for one call over its WebRTC connection.
+    def build_session(call) -> VoiceSession:
+        media = PipecatVoiceMedia(
+            call.connection,
+            deepgram_api_key=settings.DEEPGRAM_API_KEY.get_secret_value(),
+            tts_provider=settings.VOICE_TTS_PROVIDER,
+            tts_api_key=_tts_api_key(settings),
+            tts_voice=settings.VOICE_TTS_VOICE,
+            openai_api_key=settings.OPENAI_API_KEY.get_secret_value(),
+            llm_model=settings.LLM_AGENT_MODEL,
+            system_prompt=VOICE_SYSTEM_PROMPT,
+        )
+        return VoiceSession(
+            call,
+            credentials=wiring.credentials,
+            links=wiring.links,
+            sender=sender,
+            metrics=metrics,
+            media=media,
+            build_conversation=build_conversation,
+            max_call_seconds=settings.VOICE_MAX_CALL_SECONDS,
+        )
+
+    return InProcessVoiceSessionLauncher(build_session)
+
+
+# The TTS key for the configured provider; Deepgram reuses the STT key.
+def _tts_api_key(settings: Settings) -> str:
+    if settings.VOICE_TTS_PROVIDER == "cartesia":
+        return settings.CARTESIA_API_KEY.get_secret_value()
+    return settings.DEEPGRAM_API_KEY.get_secret_value()
+
+
 # --- APPLICATION --------------------------------------------------------------
 
 
@@ -262,21 +365,25 @@ def build_application(settings: Settings, *, start_workers: bool = True) -> Fast
     inbound_messages = InboundMessageDbService(session_factory)
     wiring = TurnWiring(settings, session_factory, inbound_messages)
 
-    launcher = UnavailableVoiceLauncher()
+    # 2. Auth first, because the voice launcher needs the credential store and the link service.
+    cipher = TokenCipher(settings.TOKEN_ENCRYPTION_KEY.get_secret_value()) if settings.TOKEN_ENCRYPTION_KEY else None
+    if cipher:
+        wiring.enable_auth(cipher)
+    launcher = build_voice_launcher(settings, wiring, build_sender(settings))
     voice_http_client = httpx.AsyncClient()
     voice_receiver = build_voice_receiver(settings, session_factory, launcher, voice_http_client)
     app = create_app(
         settings=settings,
         routers=[health_router, kapso_webhook_router, link_router],
-        lifespan=build_lifespan(engine, wiring, start_workers, voice_receiver, voice_http_client),
+        lifespan=build_lifespan(
+            engine, wiring, start_workers, voice_receiver, voice_http_client, launcher
+        ),
     )
     app.state.voice_launcher = launcher
     app.state.voice_call_receiver = voice_receiver
-    # 2. The router reads the service from app.state, so tests can replace it without patching.
+    # 3. The router reads the service from app.state, so tests can replace it without patching.
     app.state.kapso_webhook_ingestion_service = KapsoWebhookIngestionService(inbound_messages)
-    cipher = TokenCipher(settings.TOKEN_ENCRYPTION_KEY.get_secret_value()) if settings.TOKEN_ENCRYPTION_KEY else None
     if cipher:
-        wiring.enable_auth(cipher)
         app.state.link_service = wiring.links
     return app
 
@@ -356,6 +463,7 @@ def build_lifespan(
     start_workers: bool,
     voice_receiver: VoiceCallReceiver | None = None,
     voice_http_client: httpx.AsyncClient | None = None,
+    voice_launcher=None,
 ):
     # Opens the checkpointer, starts the workers on boot, and stops everything on shutdown.
     @asynccontextmanager
@@ -401,6 +509,10 @@ def build_lifespan(
             # Let in-flight call webhooks finish before the HTTP client and the engine go away.
             if voice_receiver is not None:
                 await voice_receiver.drain()
+            # Running calls finish and record their end before the engine goes away.
+            drain_launcher = getattr(voice_launcher, "drain", None)
+            if drain_launcher is not None:
+                await drain_launcher()
             if voice_http_client is not None:
                 await voice_http_client.aclose()
             await engine.dispose()
