@@ -33,7 +33,7 @@ markers = [
     "judge: level 3 evals scored by an LLM judge (informative, -m judge)",
     "contract: read-only MCP schema checks against the real server (-m contract)",
 ]
-addopts = "-m 'not llm and not judge and not contract'"
+addopts = "-m 'not llm and not judge and not contract' -p no:deepeval"
 
 [tool.ruff]
 line-length = 100
