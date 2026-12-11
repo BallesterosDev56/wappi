@@ -7,3 +7,15 @@ services:
       APP_ENV: ${APP_ENV:-local}
       KAPSO_WEBHOOK_SECRET: ${KAPSO_WEBHOOK_SECRET:-}
       WEBHOOK_WORKER_COUNT: ${WEBHOOK_WORKER_COUNT:-4}
+  db:
+    image: postgres:16
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: wappi
+      POSTGRES_PASSWORD: wappi
+      POSTGRES_DB: wappi
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wappi"]
+      interval: 2s
+      retries: 15
