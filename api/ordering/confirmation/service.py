@@ -56,6 +56,7 @@ class OrderConfirmationService:
     async def propose(
         self, *, user_id: UUID, channel: str, store_type: str, address_id: int
     ) -> Proposal:
+        """Persist a three-minute proposal containing the cart hash and total to confirm."""
         response = await self.gateway.call("view_cart", {"store_type": store_type})
         cart = _cart(response)
         minimum = cart.get("minimum_order")
@@ -100,6 +101,7 @@ class OrderConfirmationService:
         )
 
     async def decide(self, *, user_id: UUID, label: ConfirmationLabel | str) -> Decision:
+        """Expire/cancel as needed; place_order requires confirmation and revalidation."""
         intent = await self.intents.get_live_intent(user_id)
         if not intent:
             return Decision("NO_INTENT")

@@ -22,17 +22,49 @@ docker compose up --build
 curl -i localhost:8000/health
 ```
 
+## Arquitectura y flujo de una conversación
+
+El recorrido implementado es: **webhook de Kapso → `inbound_messages` en Postgres →
+`WorkerPool` / `TurnRunner` / `PreGate` → grafo y herramientas → confirmación →
+`OutboundSender` / Kapso**. La persistencia de entrada hace que la recepción sea rápida,
+deduplicable y recuperable; el trabajo lento ocurre después, fuera de la petición HTTP.
+
+Orden recomendado para conocer el código:
+
+1. `api/routers/kapso_webhook_router.py` valida la firma y recibe el webhook.
+2. `api/services/kapso_webhook_ingestion_service.py` extrae mensajes y los inserta mediante
+   `api/db_services/inbound_message_db_service.py`; `api/repositories/inbound_message_repository.py`
+   implementa el claim ordenado y la idempotencia en Postgres.
+3. `api/turns/worker_pool.py` reclama trabajo y `api/turns/turn_runner.py` coordina cada turno.
+   `api/turns/pre_gate.py` aplica autorización, límites, comandos y transcripción antes del grafo.
+4. `api/agent_graph/graph_builder.py` y `api/agent_graph/nodes.py` ejecutan el flujo; las
+   herramientas de `api/ordering/tools/` consultan el catálogo y el carrito.
+5. `api/ordering/confirmation/service.py` persiste propuestas, revalida el carrito y solo
+   ejecuta el pedido tras una confirmación explícita.
+6. `api/turns/outbound_sender.py` renderiza la respuesta y `api/channels/whatsapp/kapso_client.py`
+   la envía a través de Kapso. El ensamblaje completo está en `api/main.py`.
+
+`api/turns/placeholder_turn_handler.py` es un helper legado no conectado al flujo actual.
+
 ## Webhook de WhatsApp (Meta vía Kapso)
 
 `POST /webhooks/kapso` recibe los eventos de Meta que Kapso reenvía (webhook de tipo `meta`).
 
-Flujo: verificar firma → deduplicar → encolar → responder 200 (Kapso exige menos de 10 s y reintenta a los 10 s y a los 40 s).
+Flujo: verificar firma → insertar en `inbound_messages` → responder 200 (Kapso exige menos de 10 s y reintenta a los 10 s y a los 40 s). `WorkerPool` procesa después los mensajes persistidos.
 
 - **Firma:** `X-Webhook-Signature` (HMAC-SHA256 en hex sobre el body crudo, clave `KAPSO_WEBHOOK_SECRET`). Sin secret configurado responde 503 (falla cerrado); firma mala, 401.
-- **Idempotencia:** por `X-Idempotency-Key` (entrega) y por id del evento (`wamid`, o `wamid`+estado), con TTL.
-- **Concurrencia:** workers en segundo plano; un mismo remitente siempre cae en el mismo worker (orden garantizado), remitentes distintos van en paralelo. Cola llena → 503 con `Retry-After` para que Kapso reintente.
-- **Dónde agregar lógica:** `api/services/event_handlers.py` (un handler por tipo de evento).
-- **Límite conocido:** la cola y la idempotencia viven en memoria (un solo proceso, se pierden al reiniciar). Los puertos están en `api/services/ports.py` para cambiarlos por Redis o Postgres.
+- **Idempotencia:** por `(source, external_id)` en Postgres; para mensajes de Meta, `external_id` es el id del evento (`wamid`).
+- **Concurrencia:** varios workers reclaman filas de Postgres; el repositorio evita procesar simultáneamente mensajes del mismo usuario y permite paralelismo entre usuarios.
+- **Dónde agregar lógica:** `api/turns/pre_gate.py`, `api/agent_graph/` o `api/ordering/tools/`, según si la regla es previa al grafo, de conversación o de negocio.
+- **Durabilidad:** la cola y la deduplicación viven en Postgres; los mensajes atascados se reencolan y los intentos agotados quedan como fallidos.
+
+### Resumen para onboarding
+
+La petición HTTP solo verifica y persiste. Luego un worker reclama el mensaje, el pre-gate
+resuelve autenticación y casos rápidos, y el grafo carga contexto y usa las herramientas de
+ordenamiento. Una propuesta de pedido se guarda con expiración, hash y total; la confirmación
+vuelve a comprobar esos datos antes de ejecutar. Finalmente, el sender convierte la salida
+agnóstica del canal en mensajes de WhatsApp y los entrega mediante Kapso.
 
 Prueba local:
 
