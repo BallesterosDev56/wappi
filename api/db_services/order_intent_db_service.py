@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
+from api.repositories import order_intent_repository
 from api.repositories.order_intent_repository import OrderIntent, row_to_intent
 
 
@@ -126,3 +127,7 @@ class OrderIntentDbService:
                 {"user_id": user_id},
             )
             return int(result.scalar_one())
+
+    async def expire_overdue(self) -> int:
+        async with self.session_factory() as session, session.begin():
+            return await order_intent_repository.expire_overdue(session)

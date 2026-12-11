@@ -82,3 +82,11 @@ class AuthRepository:
             await session.execute(text("""UPDATE oauth_link_requests SET state=:s, code_verifier_enc=:v
                 WHERE token_hash=:h AND consumed_at IS NOT NULL"""), {"h": token_hash, "s": state, "v": verifier})
             await session.commit()
+
+    async def delete_expired_links(self) -> int:
+        async with self.session_factory() as session:
+            result = await session.execute(text(
+                "DELETE FROM oauth_link_requests WHERE expires_at <= now()"
+            ))
+            await session.commit()
+            return result.rowcount

@@ -82,6 +82,10 @@ COUNT_RECENT = text(
 )
 
 CLEAR_PAYLOAD = text("UPDATE inbound_messages SET payload = NULL WHERE id = :message_id")
+CLEAR_PROCESSED_PAYLOADS = text(
+    "UPDATE inbound_messages SET payload = NULL "
+    "WHERE status IN ('done', 'failed') AND payload IS NOT NULL"
+)
 
 
 # --- QUERIES ------------------------------------------------------------------
@@ -167,3 +171,8 @@ async def count_recent_messages(
 
 async def clear_message_payload(session: AsyncSession, message_id: int) -> None:
     await session.execute(CLEAR_PAYLOAD, {"message_id": message_id})
+
+
+async def clear_processed_payloads(session: AsyncSession) -> int:
+    result = await session.execute(CLEAR_PROCESSED_PAYLOADS)
+    return result.rowcount

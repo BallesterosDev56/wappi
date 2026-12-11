@@ -1,4 +1,5 @@
 # ruff: noqa: E501
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -29,6 +30,7 @@ from api.routers.health_router import health_router
 from api.routers.kapso_webhook_router import kapso_webhook_router
 from api.routers.link_router import link_router
 from api.services.kapso_webhook_ingestion_service import KapsoWebhookIngestionService
+from api.turns.cleanup import CleanupService
 from api.turns.outbound_sender import OutboundSender
 from api.turns.pre_gate import PreGate
 from api.turns.turn_runner import TurnRunner
@@ -244,9 +246,51 @@ def build_lifespan(engine: AsyncEngine, wiring: TurnWiring, start_workers: bool)
                 pool = wiring.build_pool(checkpointer)
                 if pool:
                     pool.start()
+                async def prune_checkpoints(older_than_s: int) -> int:
+                    # LangGraph checkpoint IDs are UUID6 values, whose timestamp is
+                    # the only activity timestamp in the built-in checkpoint schema.
+                    from langgraph.checkpoint.base.id import UUID as CheckpointUUID
+                    from langgraph.checkpoint.base.id import uuid6
+
+                    cutoff = uuid6().time - older_than_s * 10_000_000
+                    async with checkpointer.conn.cursor() as cursor:
+                        await cursor.execute(
+                            "SELECT thread_id, max(checkpoint_id) AS checkpoint_id "
+                            "FROM checkpoints GROUP BY thread_id"
+                        )
+                        rows = await cursor.fetchall()
+                    stale = []
+                    for row in rows:
+                        try:
+                            if CheckpointUUID(row["checkpoint_id"]).time < cutoff:
+                                stale.append(row["thread_id"])
+                        except (ValueError, AttributeError):
+                            logger.warning("Skipping checkpoint with invalid UUID6: %s", row)
+                    if stale:
+                        await checkpointer.aprune(stale, strategy="delete")
+                    return len(stale)
+
+                cleanup = CleanupService(
+                    intents=wiring.intents,
+                    auth=AuthDbService(wiring.session_factory),
+                    inbound=wiring.inbound_messages,
+                    prune_checkpoints=prune_checkpoints,
+                )
+
+                async def cleanup_loop() -> None:
+                    while True:
+                        try:
+                            await cleanup.run_once()
+                        except Exception:
+                            logger.exception("Periodic cleanup failed")
+                        await asyncio.sleep(300)
+
+                cleanup_task = asyncio.create_task(cleanup_loop())
                 try:
                     yield
                 finally:
+                    cleanup_task.cancel()
+                    await asyncio.gather(cleanup_task, return_exceptions=True)
                     if pool:
                         await pool.stop()
         finally:
