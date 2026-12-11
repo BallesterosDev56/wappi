@@ -57,7 +57,9 @@ def _allergen_variants(term: str) -> tuple[str, ...]:
 def mentions_allergen(product: dict[str, Any], normalized_allergies: list[str]) -> bool:
     if not normalized_allergies:
         return False
-    text = normalize_text(f"{product.get('name') or ''} {product.get('description') or ''}")
+    # 1. Menu items name the dish in 'title', search results in 'name', so both are checked.
+    name = product.get("name") or product.get("title") or ""
+    text = normalize_text(f"{name} {product.get('description') or ''}")
     return any(
         variant in text
         for allergen in normalized_allergies

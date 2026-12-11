@@ -99,6 +99,25 @@ def _render_order_summary(summary: OrderSummary, wa_id: str) -> dict:
     return _text_message(wa_id, "\n".join(lines))
 
 
+# Moves a text that follows a run of cards in front of them, keeping everything else in order.
+def _lead_cards_with_text(parts: list) -> list:
+    ordered: list = []
+    card_run: list[OptionCard] = []
+    for part in parts:
+        if isinstance(part, OptionCard):
+            card_run.append(part)
+            continue
+        # 1. WhatsApp delivers images slower than text, so a text sent after cards lands among them.
+        if isinstance(part, Text) and card_run:
+            ordered.append(part)
+            continue
+        ordered.extend(card_run)
+        card_run = []
+        ordered.append(part)
+    ordered.extend(card_run)
+    return ordered
+
+
 # Caps the whole outbound at MAX_MESSAGES, keeping a trailing choice list so the user can answer.
 def _cap_messages(messages: list[dict]) -> list[dict]:
     if len(messages) <= MAX_MESSAGES:
@@ -117,8 +136,9 @@ def render_outbound(
 ) -> list[dict]:
     messages: list[dict] = []
     card_count = 0
-    for part in outbound.parts:
-        # 1. Only the first MAX_CARDS cards go out so a recommendation stays within 4 messages.
+    # 1. The agent's comment on the cards goes first, so slow image delivery can't split the reply.
+    for part in _lead_cards_with_text(list(outbound.parts)):
+        # 2. Only the first MAX_CARDS cards go out so a recommendation stays within 4 messages.
         if isinstance(part, OptionCard):
             card_count += 1
             if card_count <= MAX_CARDS:
@@ -128,9 +148,9 @@ def render_outbound(
         elif isinstance(part, OrderSummary):
             messages.append(_render_order_summary(part, wa_id))
         elif isinstance(part, Link):
-            # 2. Links go out verbatim, they only come from tools.
+            # 3. Links go out verbatim, they only come from tools.
             messages.append(_text_message(wa_id, f"{part.label}: {part.url}"))
         elif isinstance(part, Text):
             messages.append(_text_message(wa_id, part.body))
-    # 3. A recommendation never exceeds MAX_MESSAGES, extra Text/Link parts are dropped.
+    # 4. A recommendation never exceeds MAX_MESSAGES, extra Text/Link parts are dropped.
     return _cap_messages(messages)

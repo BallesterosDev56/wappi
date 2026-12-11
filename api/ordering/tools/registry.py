@@ -37,7 +37,13 @@ class EmptyArgs(BaseModel):
 
 LLM_TOOLS = {
     "find_food": ToolSpec(
-        "find_food", "Busca comida y recomienda opciones.", FindFoodArgs, find_food
+        "find_food",
+        "Busca comida que entrega ahora y recomienda hasta 3 opciones, que el usuario ve como "
+        "tarjetas. query: solo el plato, producto, cocina o tienda (sin precio, ocasión ni "
+        "ubicación). La respuesta separa las opciones que coinciden con lo pedido de las de "
+        "relleno.",
+        FindFoodArgs,
+        find_food,
     ),
     "get_store_menu": ToolSpec(
         "get_store_menu", "Muestra el menú de una tienda.", StoreMenuArgs, get_store_menu

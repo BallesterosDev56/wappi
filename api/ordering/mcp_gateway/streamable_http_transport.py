@@ -24,7 +24,8 @@ class StreamableHttpTransport:
 
         async with create_mcp_http_client(headers=self.headers) as http_client:
             async with streamable_http_client(self.endpoint, http_client=http_client) as streams:
-                read_stream, write_stream, _ = streams
+                # mcp 2.x yields (read, write); 1.x added a session-id getter, so take two.
+                read_stream, write_stream = streams[0], streams[1]
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     result = await session.call_tool(name, arguments)

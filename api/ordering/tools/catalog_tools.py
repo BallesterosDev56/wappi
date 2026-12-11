@@ -27,6 +27,11 @@ def _payload(response: dict[str, Any], key: str) -> Any:
     return response.get(key, response.get("data", {}).get(key, []))
 
 
+# Product name as the MCP sends it: the store menu uses 'title', search results use 'name'.
+def _product_name(product: dict[str, Any]) -> str:
+    return str(product.get("name") or product.get("title") or "")
+
+
 def _fence(text: str) -> str:
     return f"<datos_tienda>{text}</datos_tienda>"
 
@@ -53,13 +58,18 @@ async def fetch_store_menu(ctx: ToolContext, store_id: Any) -> dict[str, Any]:
     return response
 
 
+# Describes what the user wants for the aligner, starting with what was actually searched.
 def _build_effective_mood(
+    query: str | None,
     mood: str | None,
     taste: list[str],
     dietetic_restrictions: list[str],
     people: int | None,
 ) -> str | None:
     parts: list[str] = []
+    # 1. The search text goes first: without it the aligner can't tell matches from filler.
+    if query:
+        parts.append(f"busca: {query}")
     if mood:
         parts.append(mood)
     if taste:
@@ -81,6 +91,33 @@ def _describe_empty_search(search_result: dict[str, Any]) -> tuple[str, str]:
         "filtered_out",
         "No quedaron opciones disponibles dentro de tu presupuesto o sin tus alérgenos.",
     )
+
+
+# One option as the agent reads it: ref, name, price and the aligner's reason when there is one.
+def _describe_option(option: dict[str, Any]) -> str:
+    text = f"{option['ref']}: {option['name']} ({option['price']})"
+    return f"{text}, {option['reason']}" if option.get("reason") else text
+
+
+# Compact text the agent gets back: what was searched, which options fit it and which are filler.
+def _summarize_search(
+    query: str, search_result: dict[str, Any], options: list[dict[str, Any]], stores: list[dict]
+) -> str:
+    # 1. The agent sees the search text so its reply can stay honest about what was found.
+    parts = [f"Búsqueda: {query}"]
+    unmatched = search_result.get("unmatched_terms") or []
+    if unmatched:
+        parts.append("Sin resultados para: " + ", ".join(str(term) for term in unmatched))
+    parts.append("Tiendas: " + "; ".join(f"{s['ref']}: {s['name']}" for s in stores))
+    # 2. Aligned picks and rating fill-ins are listed apart, so filler never passes as a match.
+    matching = [_describe_option(o) for o in options if o.get("matches_request")]
+    filler = [_describe_option(o) for o in options if not o.get("matches_request")]
+    parts.append("Coinciden con lo pedido: " + ("; ".join(matching) if matching else "ninguna"))
+    if filler:
+        parts.append(
+            "Otras opciones por calificación, no verificadas como lo pedido: " + "; ".join(filler)
+        )
+    return ". ".join(parts)
 
 
 class FindFoodArgs(BaseModel):
@@ -137,7 +174,7 @@ async def find_food(ctx: ToolContext, args: FindFoodArgs) -> ToolResult:
         people=args.people,
     )
     effective_mood = _build_effective_mood(
-        args.mood, ctx.taste, ctx.dietetic_restrictions, args.people
+        query, args.mood, ctx.taste, ctx.dietetic_restrictions, args.people
     )
     picks = await ctx.align_picks(candidates, effective_mood, budget)
     chosen = validate_picks(picks, candidates, context=personalization)[:MAX_OPTIONS]
@@ -176,14 +213,14 @@ async def find_food(ctx: ToolContext, args: FindFoodArgs) -> ToolResult:
                 "eta": pick.candidate.eta,
                 "rating": pick.candidate.rating,
                 "image_url": pick.candidate.image_url,
+                "matches_request": pick.aligned,
             }
         )
-    text = "; ".join(f"{o['ref']}: {o['name']} ({o['price']})" for o in options)
-    store_text = "; ".join(f"{s['ref']}: {s['name']}" for s in stores.values())
-    summary = f"Tiendas: {store_text}. Productos: {text}" if store_text else text
+    summary = _summarize_search(query, result, options, list(stores.values()))
     return ToolResult(_fence(summary), {"options": options, "stores": list(stores.values())})
 
 
+# Lists a store's in-stock dishes, optionally filtered by a search text, as short refs.
 async def get_store_menu(ctx: ToolContext, args: StoreMenuArgs) -> ToolResult:
     store = ctx.catalog_refs.resolve_store(args.store_ref)
     response = await fetch_store_menu(ctx, store.store_id)
@@ -194,12 +231,12 @@ async def get_store_menu(ctx: ToolContext, args: StoreMenuArgs) -> ToolResult:
         if p.get("in_stock", True) and not mentions_allergen(p, normalized_allergies)
     ]
     if args.query:
-        needle = args.query.lower()
+        needle = normalize_text(args.query).strip()
         products = [
             p
             for p in products
-            if needle in str(p.get("name", "")).lower()
-            or needle in str(p.get("description", "")).lower()
+            if needle in normalize_text(_product_name(p))
+            or needle in normalize_text(str(p.get("description") or ""))
         ]
     options = []
     for p in products[:MAX_OPTIONS]:
@@ -209,16 +246,19 @@ async def get_store_menu(ctx: ToolContext, args: StoreMenuArgs) -> ToolResult:
         options.append(
             {
                 "ref": ref,
-                "name": p.get("name", ""),
+                "name": _product_name(p),
                 "price": p.get("price", 0),
                 "description": p.get("description", ""),
                 "has_toppings": p.get("has_toppings", False),
             }
         )
-    return ToolResult(
-        _fence("; ".join(f"{x['ref']}: {x['name']} ({x['price']})" for x in options)),
-        {"options": options, "store_ref": args.store_ref},
-    )
+    # 1. An empty menu answer says so in words, so the agent doesn't act as if it found the dish.
+    menu_text = "; ".join(f"{x['ref']}: {x['name']} ({x['price']})" for x in options)
+    if not options:
+        menu_text = (
+            f"Sin productos para '{args.query}' en esta tienda" if args.query else "Menú vacío"
+        )
+    return ToolResult(_fence(menu_text), {"options": options, "store_ref": args.store_ref})
 
 
 async def get_product_options(ctx: ToolContext, args: ProductOptionsArgs) -> ToolResult:
