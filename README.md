@@ -1,6 +1,6 @@
-# Andy_V1
+# Wappi API
 
-Mini-Andy: an AI customer support agent for a fictional delivery app (QuickBite).
+API del proyecto Wappi para el Hackathon de Rappi, construida con FastAPI.
 
 ## Correr la API y los tests
 

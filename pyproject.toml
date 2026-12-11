@@ -1,7 +1,7 @@
 [project]
-name = "mini-andy"
+name = "wappi"
 version = "0.1.0"
-description = "Mini-Andy: an AI customer support agent for a fictional delivery app (QuickBite)."
+description = "Wappi: FastAPI service for the Rappi hackathon."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [

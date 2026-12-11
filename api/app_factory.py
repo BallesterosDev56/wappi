@@ -6,7 +6,7 @@ from api.core.exception_handlers import register_exception_handlers
 from api.core.settings import Settings
 from api.core.trace_id_middleware import TraceIdMiddleware
 
-APP_TITLE = "Mini-Andy API"
+APP_TITLE = "Wappi API"
 
 
 # Builds the app with trace ids, error handlers and the routers we pass in (tests pass their own).
