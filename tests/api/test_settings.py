@@ -23,3 +23,12 @@ def test_valid_app_env_is_accepted(monkeypatch):
     monkeypatch.setenv("APP_ENV", "test")
 
     assert Settings(_env_file=None).APP_ENV == "test"
+
+
+# Defaults are safe: no writes, simulated orders, nobody allowed, no .env needed.
+def test_safe_defaults_without_env_file():
+    settings = Settings(_env_file=None)
+
+    assert settings.MCP_WRITES_ENABLED is False
+    assert settings.ORDER_MODE == "dry_run"
+    assert settings.ALLOWED_WA_IDS == set()
