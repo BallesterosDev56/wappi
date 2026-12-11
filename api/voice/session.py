@@ -89,8 +89,11 @@ class VoiceSession:
         self._stop_reason = self._stop_reason or end_reason
         await self._media.close()
 
-    # Picks the unlinked or the linked flow depending on the caller's credentials.
+    # Records the start for every call, then picks the unlinked or linked flow by credentials.
     async def _run_call(self) -> str:
+        await self._safe_metric(
+            self._metrics.record_call_started(user_id=self._call.user_id, source=self._call.source)
+        )
         token = await self._credentials.get_access_token(self._call.user_id)
         if token is None:
             return await self._handle_unlinked()
@@ -106,9 +109,6 @@ class VoiceSession:
 
     # Greets, builds the conversation and runs it until hang-up or the time cap.
     async def _handle_linked(self) -> str:
-        await self._safe_metric(
-            self._metrics.record_call_started(user_id=self._call.user_id, source=self._call.source)
-        )
         await self._media.say(phrases.GREETING_PHRASE)
         conversation = await self._build_conversation(self._call)
         try:
