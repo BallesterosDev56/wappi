@@ -14,6 +14,18 @@ class MetaText(MetaPayloadModel):
     body: str | None = None
 
 
+# The row a user tapped in an interactive list.
+class MetaListReply(MetaPayloadModel):
+    id: str | None = None
+    title: str | None = None
+
+
+# Interactive reply payload; "list_reply" is set when the user tapped a list row.
+class MetaInteractive(MetaPayloadModel):
+    type: str | None = None
+    list_reply: MetaListReply | None = None
+
+
 # One inbound message; "from" is a Python keyword, so it is read through an alias.
 class MetaMessage(MetaPayloadModel):
     id: str | None = None
@@ -22,6 +34,7 @@ class MetaMessage(MetaPayloadModel):
     timestamp: str | None = None
     type: str | None = None
     text: MetaText | None = None
+    interactive: MetaInteractive | None = None
 
 
 # One delivery status update of a message we sent (sent, delivered, read, failed).
