@@ -2,6 +2,8 @@ import re
 from typing import Any
 
 from langfuse import Langfuse
+from langfuse.langchain import CallbackHandler
+from langfuse.types import MaskOtelSpansParams, MaskOtelSpansResult, OtelSpanPatch
 
 # --- CONSTANTS ----------------------------------------------------------------
 
@@ -35,16 +37,51 @@ def mask_text(text: str) -> str:
 
 
 # Langfuse mask hook: walks str/dict/list/tuple span payloads and hides personal data.
-def mask_otel_spans(*, data: Any, **kwargs: Any) -> Any:
+_MISSING = object()
+
+
+def _mask_nested_data(data: Any) -> Any:
     if isinstance(data, str):
         return mask_text(data)
     if isinstance(data, dict):
-        return {key: mask_otel_spans(data=value) for key, value in data.items()}
+        return {key: _mask_nested_data(value) for key, value in data.items()}
     if isinstance(data, list):
-        return [mask_otel_spans(data=item) for item in data]
+        return [_mask_nested_data(item) for item in data]
     if isinstance(data, tuple):
-        return tuple(mask_otel_spans(data=item) for item in data)
+        return tuple(_mask_nested_data(item) for item in data)
     return data
+
+
+def mask_otel_spans(
+    *, params: MaskOtelSpansParams | None = None, data: Any = _MISSING, **kwargs: Any
+) -> MaskOtelSpansResult | Any:
+    """Redact common secrets in SDK span attributes before Langfuse exports them.
+
+    The `data` branch preserves compatibility with the helper's previous direct callers;
+    Langfuse 5.3 invokes the hook with an OpenTelemetry `params` batch.
+    """
+    if data is not _MISSING:
+        return _mask_nested_data(data)
+    if params is None:
+        return None
+
+    patches = {}
+    for identifier, span in params.spans.items():
+        updates = {}
+        for key, value in span.attributes.items():
+            if isinstance(value, str):
+                masked = mask_text(value)
+                if masked != value:
+                    updates[key] = masked
+            elif isinstance(value, (tuple, list)) and all(
+                isinstance(item, str) for item in value
+            ):
+                masked = tuple(mask_text(item) for item in value)
+                if masked != value:
+                    updates[key] = masked
+        if updates:
+            patches[identifier] = OtelSpanPatch(set_attributes=updates)
+    return MaskOtelSpansResult(span_patches=patches)
 
 
 # --- CLIENT -------------------------------------------------------------------
@@ -59,3 +96,9 @@ def build_langfuse_client(*, public_key: str, secret_key: str, host: str) -> Lan
         sample_rate=SAMPLE_RATE,
         mask_otel_spans=mask_otel_spans,
     )
+
+
+def build_langfuse_callback_handler(*, public_key: str, trace_id: str) -> CallbackHandler:
+    """Attach a LangChain/LangGraph turn to the request trace id when it is valid."""
+    trace_context = {"trace_id": trace_id} if re.fullmatch(r"[0-9a-f]{32}", trace_id) else None
+    return CallbackHandler(public_key=public_key, trace_context=trace_context)

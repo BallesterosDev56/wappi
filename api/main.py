@@ -8,6 +8,7 @@ import httpx
 from fastapi import FastAPI
 from langchain_groq import ChatGroq
 from langchain_openai import ChatOpenAI
+from langfuse import Langfuse
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -22,6 +23,7 @@ from api.auth.token_cipher import TokenCipher
 from api.channels.whatsapp.kapso_client import KapsoClient
 from api.channels.whatsapp.meta_client import MetaClient
 from api.core.database import build_engine, build_session_factory
+from api.core.observability import build_langfuse_callback_handler, build_langfuse_client
 from api.core.settings import Settings
 from api.db_services.auth_db_service import AuthDbService
 from api.db_services.call_session_db_service import CallSessionDbService
@@ -386,6 +388,21 @@ def _tts_api_key(settings: Settings) -> str:
     return settings.DEEPGRAM_API_KEY.get_secret_value()
 
 
+def _build_optional_langfuse_client(settings: Settings) -> Langfuse | None:
+    """Enable tracing only when the project has a complete Langfuse configuration."""
+    if not settings.LANGFUSE_PUBLIC_KEY or not settings.LANGFUSE_SECRET_KEY:
+        return None
+    host = settings.LANGFUSE_HOST.strip()
+    if not host:
+        logger.warning("Langfuse tracing disabled: LANGFUSE_HOST is empty")
+        return None
+    return build_langfuse_client(
+        public_key=settings.LANGFUSE_PUBLIC_KEY.get_secret_value(),
+        secret_key=settings.LANGFUSE_SECRET_KEY.get_secret_value(),
+        host=host,
+    )
+
+
 # --- APPLICATION --------------------------------------------------------------
 
 
@@ -395,7 +412,8 @@ def build_application(settings: Settings, *, start_workers: bool = True) -> Fast
     engine = build_engine(settings.DATABASE_URL)
     session_factory = build_session_factory(engine)
     inbound_messages = InboundMessageDbService(session_factory)
-    wiring = TurnWiring(settings, session_factory, inbound_messages)
+    langfuse_client = _build_optional_langfuse_client(settings)
+    wiring = TurnWiring(settings, session_factory, inbound_messages, langfuse_client)
 
     # 2. Auth first, because the voice launcher needs the credential store and the link service.
     cipher = TokenCipher(settings.TOKEN_ENCRYPTION_KEY.get_secret_value()) if settings.TOKEN_ENCRYPTION_KEY else None
@@ -412,7 +430,8 @@ def build_application(settings: Settings, *, start_workers: bool = True) -> Fast
         settings=settings,
         routers=routers,
         lifespan=build_lifespan(
-            engine, wiring, start_workers, voice_receiver, voice_http_client, launcher
+            engine, wiring, start_workers, voice_receiver, voice_http_client, launcher,
+            langfuse_client=langfuse_client,
         ),
     )
     app.state.voice_launcher = launcher
@@ -434,10 +453,14 @@ def build_application(settings: Settings, *, start_workers: bool = True) -> Fast
 # Everything the real turn needs; the graph part is built at startup because the checkpointer is async.
 class TurnWiring:
     # Keeps the shared pieces; auth pieces appear once a token key is configured.
-    def __init__(self, settings: Settings, session_factory, inbound_messages) -> None:
+    def __init__(
+        self, settings: Settings, session_factory, inbound_messages,
+        langfuse_client: Langfuse | None = None,
+    ) -> None:
         self.settings = settings
         self.session_factory = session_factory
         self.inbound_messages = inbound_messages
+        self.langfuse_client = langfuse_client
         self.intents = OrderIntentDbService(session_factory)
         self.links = None
         self.credentials = None
@@ -488,12 +511,22 @@ class TurnWiring:
             transcriber=GroqWhisperTranscriber(settings),
             unlink=unlink,
         )
+        langfuse_callback_factory = None
+        if self.langfuse_client is not None and settings.LANGFUSE_PUBLIC_KEY is not None:
+            public_key = settings.LANGFUSE_PUBLIC_KEY.get_secret_value()
+
+            def langfuse_callback_factory(trace_id: str):
+                return build_langfuse_callback_handler(
+                    public_key=public_key,
+                    trace_id=trace_id,
+                )
         runner = TurnRunner(
             inbound=self.inbound_messages,
             pre_gate=pre_gate,
             graph=graph,
             sender=sender,
             turn_config=build_turn_config_factory(settings, gateway_for, self.intents),
+            langfuse_callback_factory=langfuse_callback_factory,
             max_attempts=MAX_TURN_ATTEMPTS,
         )
         return WorkerPool(self.inbound_messages, runner.run_once, settings.WORKER_COUNT)
@@ -507,6 +540,7 @@ def build_lifespan(
     voice_receiver: VoiceCallReceiver | None = None,
     voice_http_client: httpx.AsyncClient | None = None,
     voice_launcher=None,
+    langfuse_client: Langfuse | None = None,
 ):
     # Opens the checkpointer, starts the workers on boot, and stops everything on shutdown.
     @asynccontextmanager
@@ -558,6 +592,8 @@ def build_lifespan(
                 await drain_launcher()
             if voice_http_client is not None:
                 await voice_http_client.aclose()
+            if langfuse_client is not None:
+                langfuse_client.shutdown()
             await engine.dispose()
 
     return lifespan

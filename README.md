@@ -73,3 +73,15 @@ BODY='{"object":"whatsapp_business_account","entry":[{"changes":[{"field":"messa
 SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$KAPSO_WEBHOOK_SECRET" -hex | sed 's/^.* //')
 curl -i localhost:8000/webhooks/kapso -H "X-Webhook-Signature: $SIG" -H "X-Idempotency-Key: k1" -d "$BODY"
 ```
+
+## Trazas locales en Langfuse Cloud
+
+Configura `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` y `LANGFUSE_HOST` en `.env`. Con las
+credenciales completas, cada turno que llega al grafo de LangGraph se envía a Langfuse; la traza
+reutiliza el `X-Trace-Id` del webhook y agrupa sesiones por un identificador seudónimo derivado
+del ID interno del usuario. El número de WhatsApp no se usa como ID de usuario.
+
+Antes de la demo, usa una conversación de prueba: las trazas incluyen entradas y salidas del
+modelo y de las herramientas. La máscara actual oculta teléfonos, correos, tokens, números de
+tarjeta y parámetros OAuth que detecta. Correos o direcciones escritos en texto libre pueden no
+coincidir con esos patrones, así que evita datos reales en el recorrido mostrado.

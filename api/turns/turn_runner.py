@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -22,6 +23,7 @@ REPLY_ACTIONS = frozenset({"NOTICE", "AUTH_REPLY", "UNLINKED"})
 SILENT_ACTIONS = frozenset({"IGNORE", "DROP"})
 
 TurnConfigFactory = Callable[[ClaimedMessage], Awaitable[dict[str, Any]]]
+LangfuseCallbackFactory = Callable[[str], Any]
 
 
 # --- RUNNER -------------------------------------------------------------------
@@ -38,6 +40,7 @@ class TurnRunner:
         graph: Any,
         sender: Any,
         turn_config: TurnConfigFactory,
+        langfuse_callback_factory: LangfuseCallbackFactory | None = None,
         max_attempts: int = 3,
         slow_turn_after_s: float = SLOW_TURN_AFTER_S,
     ) -> None:
@@ -46,6 +49,7 @@ class TurnRunner:
         self._graph = graph
         self._sender = sender
         self._turn_config = turn_config
+        self._langfuse_callback_factory = langfuse_callback_factory
         self._max_attempts = max_attempts
         self._slow_turn_after_s = slow_turn_after_s
 
@@ -81,6 +85,18 @@ class TurnRunner:
     async def _run_agent(self, claimed: ClaimedMessage, decision: Any, trace_id: str) -> None:
         await self._sender.mark_read_and_typing(claimed.wa_id, claimed.external_id)
         config = await self._turn_config(claimed)
+        if self._langfuse_callback_factory is not None:
+            config = dict(config)
+            callbacks = list(config.get("callbacks") or [])
+            callbacks.append(self._langfuse_callback_factory(trace_id))
+            config["callbacks"] = callbacks
+            config["run_name"] = "WAPI WhatsApp turn"
+            config["tags"] = [*config.get("tags", []), "wapi", "whatsapp"]
+            config["metadata"] = {
+                **config.get("metadata", {}),
+                "langfuse_user_id": _anonymous_user_id(claimed.user_id),
+                "langfuse_session_id": f"wapi-{_anonymous_user_id(claimed.user_id)}",
+            }
         # 1. A list reply travels as its id ("addr:a1"); the graph resolves it against its refs.
         turn_input = {"messages": [HumanMessage(content=decision.reply_id or decision.text or "")]}
         slow_notice = asyncio.create_task(self._send_slow_notice(claimed.wa_id, trace_id))
@@ -91,6 +107,7 @@ class TurnRunner:
         parts = state.get("outbound") or []
         if parts:
             await self._sender.send(claimed.wa_id, OutboundMessage(parts=parts), trace_id)
+
 
     # After the slow-turn delay, tells the user we are still working; cancelled when the turn ends.
     async def _send_slow_notice(self, wa_id: str, trace_id: str) -> None:
@@ -117,3 +134,8 @@ class TurnRunner:
             await self._send_text(claimed.wa_id, text, trace_id)
         except Exception:
             logger.exception("Could not send the error message for message %s", claimed.id)
+
+
+def _anonymous_user_id(user_id: Any) -> str:
+    """Return a stable pseudonymous id for grouping traces without uploading a phone number."""
+    return hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:20]
