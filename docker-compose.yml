@@ -5,3 +5,5 @@ services:
       - "8000:8000"
     environment:
       APP_ENV: ${APP_ENV:-local}
+      KAPSO_WEBHOOK_SECRET: ${KAPSO_WEBHOOK_SECRET:-}
+      WEBHOOK_WORKER_COUNT: ${WEBHOOK_WORKER_COUNT:-4}
