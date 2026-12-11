@@ -6,8 +6,10 @@ from langchain_core.messages import ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 
-from api.core.outbound_message import Link, OptionCard
+from api.channels.whatsapp.option_cards import build_option_cards
+from api.core.outbound_message import Link
 from api.ordering.tools import LLM_TOOLS, CatalogRefs, ToolContext, ToolSpec
+from api.ordering.tools.addresses import read_address_coordinates
 
 # --- CONSTANTS ----------------------------------------------------------------
 
@@ -53,17 +55,6 @@ def format_tool_error(error: Exception) -> str:
     return TOOL_ERROR_TEXT.format(error=type(error).__name__)
 
 
-# Reads the coordinates of the chosen address from the MCP, so they never live in the state.
-async def read_address_coordinates(gateway: Any, address_id: Any) -> tuple[Any, Any]:
-    if address_id is None:
-        return None, None
-    answer = await gateway.call("get_user_addresses", {})
-    for address in answer.get("addresses") or (answer.get("data") or {}).get("addresses") or []:
-        if address.get("id") == address_id:
-            return address.get("lat"), address.get("lng")
-    return None, None
-
-
 # Builds the ToolContext of one tool call from the checkpointed state and the per-turn config.
 def build_tool_context(
     state: dict[str, Any],
@@ -89,26 +80,6 @@ def build_tool_context(
         align_picks=deps.align_picks,
         map_mood=deps.map_mood,
     )
-
-
-# Option cards for the options a tool returned (only find_food shows cards).
-def build_option_cards(tool_name: str, data: dict[str, Any]) -> list[OptionCard]:
-    if tool_name != "find_food":
-        return []
-    return [
-        OptionCard(
-            ref=option["ref"],
-            image_url=option.get("image_url"),
-            store_name=option.get("store_name") or "",
-            product_name=option["name"],
-            price=int(option["price"]),
-            currency=DEFAULT_CURRENCY,
-            eta=option.get("eta"),
-            rating=option.get("rating"),
-            reason=option.get("reason"),
-        )
-        for option in data.get("options", [])
-    ]
 
 
 # Plain dict of a Proposal, so the checkpoint never holds a service object.
