@@ -255,13 +255,14 @@ class AgentNodes:
             await self.deps.intents.cancel(intent.id)
         return {}
 
-    # Refreshes the user context when it is older than 30 minutes and applies an address reply.
+    # Refreshes the full context only when absent or older than 30 minutes; every turn still
+    # refreshes recent order statuses, and an explicit address reply overrides the active one.
     async def load_context(self, state: AgentState, config: RunnableConfig) -> Command:
         user_context = state.get("user_context") or {}
         refs = state.get("catalog_refs") or {}
         slots = dict(state.get("session_slots") or {})
         update: dict[str, Any] = {}
-        # 1. Only reload when there is no context or it is stale, to spare the MCP.
+        # 1. Avoid the full MCP context read unless it is missing or stale.
         age = time.time() - user_context.get("loaded_at", 0)
         history = None
         if not user_context or age > CONTEXT_MAX_AGE_SECONDS:
@@ -278,9 +279,9 @@ class AgentNodes:
             history = reads[4]
             user_context, refs, active = build_user_context(tuple(reads), refs)
             update.update({"user_context": user_context, "catalog_refs": refs})
-            # 2. The active address only seeds the slot; an address the user picked wins.
+            # 2. The active address is only the default; a user's explicit address pick wins.
             slots.setdefault("address_id", active)
-        # 3. A list reply "addr:a1" picks the address and becomes a plain sentence for the agent.
+        # 3. "addr:a1" resolves against loaded refs, updates the slot, and becomes agent text.
         picked = self.address_pick(state, refs)
         if picked:
             slots["address_id"], label, message = picked
@@ -293,6 +294,7 @@ class AgentNodes:
         context["order_statuses"] = order_statuses
         update["user_context"] = context
         update["session_slots"] = slots
+        # 4. No selected address sends the graph to ask_address; otherwise the agent proceeds.
         goto = "agent" if slots.get("address_id") else "ask_address"
         return Command(update=update, goto=goto)
 
@@ -321,7 +323,7 @@ class AgentNodes:
         rewritten = HumanMessage(content=f"Usa la dirección {address['label']}", id=original.id)
         return address["address_id"], address["label"], rewritten
 
-    # Lists the saved addresses (already loaded) so the user picks one with an addr: reply.
+    # Presents the addresses loaded in context; the user's addr: reply is resolved next turn.
     async def ask_address(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         addresses = (state.get("catalog_refs") or {}).get("addresses") or {}
         if not addresses:

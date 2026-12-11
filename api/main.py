@@ -142,7 +142,8 @@ def build_graph_deps(settings: Settings, intents: OrderIntentDbService) -> Graph
         prompt = f"Reply with one word (CONFIRM, CHANGE, CANCEL or UNCLEAR) for this answer to an order summary: {user_text}"
         return str((await confirm_model.ainvoke(prompt)).content).strip().upper()
 
-    # No alignment step yet: candidates go through untouched.
+    # The alignment model selects existing candidate refs and explains each choice;
+    # a model failure falls back to no extra picks so callers can handle an empty result.
     async def align_picks(candidates: list, mood: str | None, budget: int | None) -> list:
         if not candidates:
             return []
@@ -159,7 +160,7 @@ def build_graph_deps(settings: Settings, intents: OrderIntentDbService) -> Graph
             logger.exception("Pick alignment failed; using deterministic fallback")
             return []
 
-    # No mood mapping yet: no extra categories.
+    # The mood model proposes categories, filters them to known names, and falls back to [].
     async def map_mood(mood: str, names: list[str]) -> list[str]:
         if not mood or not names:
             return []
@@ -192,10 +193,12 @@ def build_sender(settings: Settings) -> OutboundSender | None:
 
 
 def build_prune_checkpoints(checkpointer: AsyncPostgresSaver):
-    """Build a serialized cleanup callback using only saver-managed cursors."""
+    """Build a serialized callback that removes checkpoint threads idle for 24 hours."""
     prune_lock = asyncio.Lock()
 
     async def prune_checkpoints(older_than_s: int) -> int:
+        # Compare the newest checkpoint per thread by UUID6 timestamp; the cleanup caller
+        # passes 24 hours, so only threads with no checkpoint in that window are deleted.
         from langgraph.checkpoint.base.id import UUID as CheckpointUUID
         from langgraph.checkpoint.base.id import uuid6
 
