@@ -1,20 +1,11 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import text
+import api.repositories.user_repository as user_repository
 
 # --- CONSTANTS ----------------------------------------------------------------
 
 WHATSAPP_CHANNEL = "whatsapp"
-SELECT_USER_BY_IDENTITY = text(
-    "SELECT user_id FROM user_identities "
-    "WHERE channel = :channel AND kind = :kind AND value = :value"
-)
-INSERT_USER = text("INSERT INTO users DEFAULT VALUES RETURNING id")
-INSERT_IDENTITY = text(
-    "INSERT INTO user_identities (user_id, channel, kind, value) "
-    "VALUES (:user_id, :channel, :kind, :value) ON CONFLICT DO NOTHING"
-)
 
 
 # --- SERVICE ------------------------------------------------------------------
@@ -32,17 +23,15 @@ class CallerIdentityDbService:
         if not identities:
             raise ValueError("a caller needs a bsuid or a wa_id")
         async with self.session_factory() as session:
-            # 1. Look up in priority order so the BSUID wins over the phone number.
-            for kind, value in identities:
-                params = {"channel": WHATSAPP_CHANNEL, "kind": kind, "value": value}
-                result = await session.execute(SELECT_USER_BY_IDENTITY, params)
-                found = result.scalar_one_or_none()
-                if found is not None:
-                    return found
-            # 2. Unknown caller: create the user and attach every identity we were given.
-            new_user_id = (await session.execute(INSERT_USER)).scalar_one()
-            for kind, value in identities:
-                identity = {"channel": WHATSAPP_CHANNEL, "kind": kind, "value": value}
-                await session.execute(INSERT_IDENTITY, {"user_id": new_user_id, **identity})
+            # 1. Known caller: nothing to write, so skip the commit.
+            found = await user_repository.find_user_id_by_identities(
+                session, channel=WHATSAPP_CHANNEL, identities=identities
+            )
+            if found is not None:
+                return found
+            # 2. Unknown caller: the repository creates it and settles any race; we just commit.
+            user_id = await user_repository.create_user_with_identities(
+                session, channel=WHATSAPP_CHANNEL, identities=identities
+            )
             await session.commit()
-            return new_user_id
+            return user_id
