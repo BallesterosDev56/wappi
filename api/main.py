@@ -6,8 +6,10 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
+from langchain_groq import ChatGroq
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -116,8 +118,24 @@ def build_turn_config_factory(settings: Settings, gateway_for, intents: OrderInt
 
 # Builds the graph's LLM-backed pieces from the configured models.
 def build_graph_deps(settings: Settings, intents: OrderIntentDbService) -> GraphDeps:
-    api_key = settings.OPENAI_API_KEY.get_secret_value() if settings.OPENAI_API_KEY else None
-    confirm_model = ChatOpenAI(model=settings.LLM_CONFIRM_MODEL, api_key=api_key)
+    openai_key = settings.OPENAI_API_KEY.get_secret_value() if settings.OPENAI_API_KEY else None
+    groq_key = settings.GROQ_API_KEY.get_secret_value() if settings.GROQ_API_KEY else None
+    confirm_model = ChatGroq(model=settings.LLM_CONFIRM_MODEL, api_key=groq_key)
+    mood_model = ChatGroq(model=settings.LLM_MOOD_MODEL, api_key=groq_key)
+    align_model = ChatGroq(model=settings.LLM_ALIGN_MODEL, api_key=groq_key)
+
+    class Pick(BaseModel):
+        ref: str
+        reason: str = ""
+
+    class Picks(BaseModel):
+        picks: list[Pick] = Field(default_factory=list)
+
+    class Categories(BaseModel):
+        categories: list[str] = Field(default_factory=list)
+
+    align_structured = align_model.with_structured_output(Picks)
+    mood_structured = mood_model.with_structured_output(Categories)
 
     # Asks the small model for one label; the code rules in classify_confirmation have the last word.
     async def label_confirmation(user_text: str) -> str:
@@ -126,14 +144,38 @@ def build_graph_deps(settings: Settings, intents: OrderIntentDbService) -> Graph
 
     # No alignment step yet: candidates go through untouched.
     async def align_picks(candidates: list, mood: str | None, budget: int | None) -> list:
-        return candidates
+        if not candidates:
+            return []
+        try:
+            compact = [{"ref": c.ref, "name": c.name, "description": c.description,
+                        "price": c.price, "rating": c.rating} for c in candidates]
+            response = await align_structured.ainvoke(
+                f"Elige productos según ánimo {mood or 'cualquiera'} y presupuesto {budget or 'sin límite'}. "
+                f"Devuelve solo refs existentes y una razón breve: {compact}"
+            )
+            data = response.model_dump() if hasattr(response, "model_dump") else response
+            return data.get("picks", []) if isinstance(data, dict) else []
+        except Exception:
+            logger.exception("Pick alignment failed; using deterministic fallback")
+            return []
 
     # No mood mapping yet: no extra categories.
     async def map_mood(mood: str, names: list[str]) -> list[str]:
-        return []
+        if not mood or not names:
+            return []
+        try:
+            response = await mood_structured.ainvoke(
+                f"Relaciona el ánimo '{mood}' con categorías existentes. Solo usa estas categorías: {names}"
+            )
+            data = response.model_dump() if hasattr(response, "model_dump") else response
+            categories = data.get("categories", []) if isinstance(data, dict) else []
+            return [str(category) for category in categories if str(category) in names]
+        except Exception:
+            logger.exception("Mood mapping failed; using original mood")
+            return []
 
     return GraphDeps(
-        chat_model=ChatOpenAI(model=settings.LLM_AGENT_MODEL, api_key=api_key),
+        chat_model=ChatOpenAI(model=settings.LLM_AGENT_MODEL, api_key=openai_key),
         intents=intents,
         label_confirmation=label_confirmation,
         align_picks=align_picks,
@@ -246,6 +288,7 @@ def build_lifespan(engine: AsyncEngine, wiring: TurnWiring, start_workers: bool)
                 pool = wiring.build_pool(checkpointer)
                 if pool:
                     pool.start()
+                prune_lock = asyncio.Lock()
                 async def prune_checkpoints(older_than_s: int) -> int:
                     # LangGraph checkpoint IDs are UUID6 values, whose timestamp is
                     # the only activity timestamp in the built-in checkpoint schema.
@@ -253,22 +296,27 @@ def build_lifespan(engine: AsyncEngine, wiring: TurnWiring, start_workers: bool)
                     from langgraph.checkpoint.base.id import uuid6
 
                     cutoff = uuid6().time - older_than_s * 10_000_000
-                    async with checkpointer.conn.cursor() as cursor:
-                        await cursor.execute(
-                            "SELECT thread_id, max(checkpoint_id) AS checkpoint_id "
-                            "FROM checkpoints GROUP BY thread_id"
-                        )
-                        rows = await cursor.fetchall()
-                    stale = []
-                    for row in rows:
-                        try:
-                            if CheckpointUUID(row["checkpoint_id"]).time < cutoff:
-                                stale.append(row["thread_id"])
-                        except (ValueError, AttributeError):
-                            logger.warning("Skipping checkpoint with invalid UUID6: %s", row)
-                    if stale:
-                        await checkpointer.aprune(stale, strategy="delete")
-                    return len(stale)
+                    async with prune_lock:
+                        # _cursor() uses the saver-managed connection/pipeline; the raw
+                        # connection would race with worker checkpoint cursors.
+                        async with checkpointer._cursor() as cursor:
+                            await cursor.execute(
+                                "SELECT thread_id, max(checkpoint_id) AS checkpoint_id "
+                                "FROM checkpoints GROUP BY thread_id"
+                            )
+                            rows = await cursor.fetchall()
+                        stale = []
+                        for row in rows:
+                            try:
+                                if CheckpointUUID(row["checkpoint_id"]).time < cutoff:
+                                    stale.append(row["thread_id"])
+                            except (ValueError, AttributeError):
+                                logger.warning("Skipping checkpoint with invalid UUID6: %s", row)
+                        # Release the cursor before aprune; aprune opens its own managed
+                        # cursor while prune_lock serializes this operation with cleanup.
+                        if stale:
+                            await checkpointer.aprune(stale, strategy="delete")
+                        return len(stale)
 
                 cleanup = CleanupService(
                     intents=wiring.intents,

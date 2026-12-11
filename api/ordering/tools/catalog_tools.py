@@ -63,7 +63,12 @@ async def find_food(ctx: ToolContext, args: FindFoodArgs) -> ToolResult:
     picks = await ctx.align_picks(candidates, args.mood, budget)
     chosen = validate_picks(picks, candidates)[:5]
     options = []
+    stores: dict[str, dict[str, Any]] = {}
     for pick in chosen:
+        store_ref = ctx.catalog_refs.add_store(
+            pick.candidate.store_id, pick.candidate.store_type or ctx.store_type
+        )
+        stores.setdefault(store_ref, {"ref": store_ref, "name": pick.candidate.store_name})
         ref = ctx.catalog_refs.add_product(
             pick.candidate.product_id,
             pick.candidate.store_id,
@@ -77,13 +82,16 @@ async def find_food(ctx: ToolContext, args: FindFoodArgs) -> ToolResult:
                 "price": pick.candidate.price,
                 "reason": pick.reason,
                 "store_name": pick.candidate.store_name,
+                "store_ref": store_ref,
                 "eta": pick.candidate.eta,
                 "rating": pick.candidate.rating,
                 "image_url": pick.candidate.image_url,
             }
         )
     text = "; ".join(f"{o['ref']}: {o['name']} ({o['price']})" for o in options)
-    return ToolResult(_fence(text), {"options": options})
+    store_text = "; ".join(f"{s['ref']}: {s['name']}" for s in stores.values())
+    summary = f"Tiendas: {store_text}. Productos: {text}" if store_text else text
+    return ToolResult(_fence(summary), {"options": options, "stores": list(stores.values())})
 
 
 async def get_store_menu(ctx: ToolContext, args: StoreMenuArgs) -> ToolResult:
