@@ -1,26 +1,153 @@
 # ruff: noqa: E501
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import AsyncEngine
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
+from api.agent_graph import GraphDeps, build_agent_graph
 from api.app_factory import create_app
 from api.auth.credential_store import CredentialStore
-from api.auth.link_service import LinkService
+from api.auth.link_service import LinkService, unlink_user
 from api.auth.rappi_oauth_client import RappiOAuthClient
 from api.auth.token_cipher import TokenCipher
+from api.channels.whatsapp.kapso_client import KapsoClient
 from api.core.database import build_engine, build_session_factory
 from api.core.settings import Settings
 from api.db_services.auth_db_service import AuthDbService
-from api.db_services.inbound_message_db_service import InboundMessageDbService
+from api.db_services.inbound_message_db_service import ClaimedMessage, InboundMessageDbService
+from api.db_services.order_intent_db_service import OrderIntentDbService
+from api.ordering.confirmation import OrderConfirmationService
+from api.ordering.mcp_gateway.gateway import McpGateway
+from api.ordering.mcp_gateway.streamable_http_transport import StreamableHttpTransport
 from api.routers.health_router import health_router
 from api.routers.kapso_webhook_router import kapso_webhook_router
 from api.routers.link_router import link_router
 from api.services.kapso_webhook_ingestion_service import KapsoWebhookIngestionService
-from api.turns.placeholder_turn_handler import log_inbound_message
+from api.turns.outbound_sender import OutboundSender
+from api.turns.pre_gate import PreGate
+from api.turns.turn_runner import TurnRunner
+from api.turns.voice_transcriber import GroqWhisperTranscriber
 from api.turns.worker_pool import WorkerPool
+
+logger = logging.getLogger(__name__)
+
+# --- CONSTANTS ----------------------------------------------------------------
+
+MCP_ENDPOINT = "https://mcp.rappi.com/mcp"
+STORE_TYPE = "restaurant"
+MAX_TURN_ATTEMPTS = 3
+LINKED_OUTCOME = "LINKED"
+SAVE_RAPPI_USER_ID = text("UPDATE users SET rappi_user_id = :rappi_user_id WHERE id = :user_id")
+
+
+# --- HELPERS ------------------------------------------------------------------
+
+
+# Link service that, right after a successful link, asks whoami and stores users.rappi_user_id.
+class WhoamiRecordingLinkService(LinkService):
+    # Keeps what it needs to build the user's gateway and write the id.
+    def __init__(self, *args, session_factory: async_sessionmaker, gateway_for, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._session_factory = session_factory
+        self._gateway_for = gateway_for
+
+    # Completes the link and, when it worked, saves the Rappi user id (a failure only gets logged).
+    async def complete_from_pasted_url(self, user_id, pasted_text: str) -> str:
+        outcome = await super().complete_from_pasted_url(user_id, pasted_text)
+        if outcome != LINKED_OUTCOME:
+            return outcome
+        try:
+            gateway = await self._gateway_for(user_id)
+            whoami = await gateway.call("whoami", {})
+            rappi_user_id = str((whoami.get("data") or {}).get("rappi_user_id") or "")
+            async with self._session_factory() as session, session.begin():
+                await session.execute(
+                    SAVE_RAPPI_USER_ID, {"rappi_user_id": rappi_user_id, "user_id": user_id}
+                )
+        except Exception:
+            logger.exception("Could not store the Rappi user id after linking")
+        return outcome
+
+
+# Builds the per-user gateway: the user's own token, and writes only when the flag allows it.
+def build_gateway_factory(settings: Settings, credentials: CredentialStore):
+    # Raises when the user has no valid token, which fails the turn instead of calling the MCP blind.
+    async def gateway_for(user_id) -> McpGateway:
+        token = await credentials.get_access_token(user_id)
+        if token is None:
+            raise PermissionError("user has no Rappi token")
+        transport = StreamableHttpTransport(MCP_ENDPOINT, token)
+        return McpGateway(transport=transport, writes_enabled=settings.MCP_WRITES_ENABLED)
+
+    return gateway_for
+
+
+# Builds the per-turn config the graph reads: thread, user, gateway and confirmation service.
+def build_turn_config_factory(settings: Settings, gateway_for, intents: OrderIntentDbService):
+    # Config for one claimed message; the thread id is the user id so history follows the user.
+    async def turn_config(claimed: ClaimedMessage) -> dict:
+        gateway = await gateway_for(claimed.user_id)
+        confirmation = OrderConfirmationService(
+            intents=intents,
+            gateway=gateway,
+            order_mode=settings.ORDER_MODE,
+            max_total=settings.ORDER_MAX_TOTAL,
+            max_per_day=settings.ORDER_MAX_PER_DAY,
+        )
+        return {
+            "configurable": {
+                "thread_id": str(claimed.user_id),
+                "user_id": claimed.user_id,
+                "gateway": gateway,
+                "confirmation": confirmation,
+            }
+        }
+
+    return turn_config
+
+
+# Builds the graph's LLM-backed pieces from the configured models.
+def build_graph_deps(settings: Settings, intents: OrderIntentDbService) -> GraphDeps:
+    api_key = settings.OPENAI_API_KEY.get_secret_value() if settings.OPENAI_API_KEY else None
+    confirm_model = ChatOpenAI(model=settings.LLM_CONFIRM_MODEL, api_key=api_key)
+
+    # Asks the small model for one label; the code rules in classify_confirmation have the last word.
+    async def label_confirmation(user_text: str) -> str:
+        prompt = f"Reply with one word (CONFIRM, CHANGE, CANCEL or UNCLEAR) for this answer to an order summary: {user_text}"
+        return str((await confirm_model.ainvoke(prompt)).content).strip().upper()
+
+    # No alignment step yet: candidates go through untouched.
+    async def align_picks(candidates: list, mood: str | None, budget: int | None) -> list:
+        return candidates
+
+    # No mood mapping yet: no extra categories.
+    async def map_mood(mood: str, names: list[str]) -> list[str]:
+        return []
+
+    return GraphDeps(
+        chat_model=ChatOpenAI(model=settings.LLM_AGENT_MODEL, api_key=api_key),
+        intents=intents,
+        label_confirmation=label_confirmation,
+        align_picks=align_picks,
+        map_mood=map_mood,
+    )
+
+
+# Builds the Kapso sender, or None when Kapso is not configured (local runs without keys).
+def build_sender(settings: Settings) -> OutboundSender | None:
+    if settings.KAPSO_API_KEY is None:
+        return None
+    kapso = KapsoClient(settings.KAPSO_API_KEY.get_secret_value(), settings.KAPSO_PHONE_NUMBER_ID)
+    return OutboundSender(kapso, settings.CARD_IMAGES_ENABLED)
+
+
+# --- APPLICATION --------------------------------------------------------------
 
 
 # Builds the real app: engine, queue service, routers and (optionally) the worker pool lifespan.
@@ -29,34 +156,100 @@ def build_application(settings: Settings, *, start_workers: bool = True) -> Fast
     engine = build_engine(settings.DATABASE_URL)
     session_factory = build_session_factory(engine)
     inbound_messages = InboundMessageDbService(session_factory)
-    worker_pool = WorkerPool(inbound_messages, log_inbound_message, settings.WORKER_COUNT)
+    wiring = TurnWiring(settings, session_factory, inbound_messages)
 
     app = create_app(
         settings=settings,
         routers=[health_router, kapso_webhook_router, link_router],
-        lifespan=build_lifespan(engine, worker_pool, start_workers),
+        lifespan=build_lifespan(engine, wiring, start_workers),
     )
     # 2. The router reads the service from app.state, so tests can replace it without patching.
     app.state.kapso_webhook_ingestion_service = KapsoWebhookIngestionService(inbound_messages)
-    auth_db = AuthDbService(session_factory)
     cipher = TokenCipher(settings.TOKEN_ENCRYPTION_KEY.get_secret_value()) if settings.TOKEN_ENCRYPTION_KEY else None
     if cipher:
-        oauth = RappiOAuthClient(settings.RAPPI_CLIENT_ID, httpx.AsyncClient())
-        app.state.link_service = LinkService(auth_db, cipher, oauth, CredentialStore(auth_db, cipher, oauth), settings.PUBLIC_BASE_URL)
+        wiring.enable_auth(cipher)
+        app.state.link_service = wiring.links
     return app
 
 
+# Everything the real turn needs; the graph part is built at startup because the checkpointer is async.
+class TurnWiring:
+    # Keeps the shared pieces; auth pieces appear once a token key is configured.
+    def __init__(self, settings: Settings, session_factory, inbound_messages) -> None:
+        self.settings = settings
+        self.session_factory = session_factory
+        self.inbound_messages = inbound_messages
+        self.intents = OrderIntentDbService(session_factory)
+        self.links = None
+        self.credentials = None
+
+    # Builds the OAuth, credential and link services that need the encryption key.
+    def enable_auth(self, cipher: TokenCipher) -> None:
+        auth_db = AuthDbService(self.session_factory)
+        oauth = RappiOAuthClient(self.settings.RAPPI_CLIENT_ID, httpx.AsyncClient())
+        self.credentials = CredentialStore(auth_db, cipher, oauth)
+        self.links = WhoamiRecordingLinkService(
+            auth_db, cipher, oauth, self.credentials, self.settings.PUBLIC_BASE_URL,
+            session_factory=self.session_factory,
+            gateway_for=build_gateway_factory(self.settings, self.credentials),
+        )
+
+    # Builds the worker pool around a graph that uses the given Postgres checkpointer.
+    def build_pool(self, checkpointer: AsyncPostgresSaver) -> WorkerPool | None:
+        sender = build_sender(self.settings)
+        if self.links is None or sender is None:
+            logger.warning("Workers not started: set TOKEN_ENCRYPTION_KEY and KAPSO_API_KEY")
+            return None
+        settings = self.settings
+        graph = build_agent_graph(build_graph_deps(settings, self.intents), checkpointer=checkpointer)
+        gateway_for = build_gateway_factory(settings, self.credentials)
+
+        # Deletes credentials, intent and conversation thread when the user asks to unlink.
+        async def unlink(user_id) -> None:
+            await unlink_user(
+                user_id=user_id, credentials=self.credentials, intents=self.intents, checkpointer=checkpointer
+            )
+
+        pre_gate = PreGate(
+            allowed_wa_ids=settings.ALLOWED_WA_IDS,
+            inbound=self.inbound_messages,
+            credentials=self.credentials,
+            links=self.links,
+            transcriber=GroqWhisperTranscriber(settings),
+            unlink=unlink,
+        )
+        runner = TurnRunner(
+            inbound=self.inbound_messages,
+            pre_gate=pre_gate,
+            graph=graph,
+            sender=sender,
+            turn_config=build_turn_config_factory(settings, gateway_for, self.intents),
+            max_attempts=MAX_TURN_ATTEMPTS,
+        )
+        return WorkerPool(self.inbound_messages, runner.run_once, settings.WORKER_COUNT)
+
+
 # Makes the lifespan that runs the worker pool (if asked) and always releases the engine.
-def build_lifespan(engine: AsyncEngine, worker_pool: WorkerPool, start_workers: bool):
-    # Starts the workers on boot and stops them, then closes database connections, on shutdown.
+def build_lifespan(engine: AsyncEngine, wiring: TurnWiring, start_workers: bool):
+    # Opens the checkpointer, starts the workers on boot, and stops everything on shutdown.
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if start_workers:
-            worker_pool.start()
         try:
-            yield
+            if not start_workers:
+                yield
+                return
+            async with AsyncPostgresSaver.from_conn_string(wiring.settings.DATABASE_URL) as checkpointer:
+                # 1. setup() creates the checkpoint tables on first boot and is a no-op afterwards.
+                await checkpointer.setup()
+                pool = wiring.build_pool(checkpointer)
+                if pool:
+                    pool.start()
+                try:
+                    yield
+                finally:
+                    if pool:
+                        await pool.stop()
         finally:
-            await worker_pool.stop()
             await engine.dispose()
 
     return lifespan
