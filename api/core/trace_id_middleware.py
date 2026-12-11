@@ -28,8 +28,8 @@ class TraceIdMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # 2. Always make our own id; a client-sent X-Trace-Id is ignored so nobody can fake one.
-        trace_id = str(uuid4())
+        # 2. Make our own 32-hex OTel id; a client-sent X-Trace-Id is ignored so nobody fakes one.
+        trace_id = uuid4().hex
         # 3. Save it in scope["state"] so request.state.trace_id works in routes and handlers.
         scope.setdefault("state", {})[TRACE_ID_STATE_KEY] = trace_id
 

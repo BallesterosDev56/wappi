@@ -1,30 +1,29 @@
-from uuid import UUID
+import re
 
 from api.core.trace_id_middleware import TRACE_ID_HEADER
 
 # --- CONSTANTS ----------------------------------------------------------------
 
-UUID_V4 = 4
-CLIENT_SUPPLIED_TRACE_ID = "00000000-0000-4000-8000-000000000000"
+OTEL_TRACE_ID = re.compile(r"^[0-9a-f]{32}$")
+CLIENT_SUPPLIED_TRACE_ID = "0" * 32
 
 
 # --- HELPERS ------------------------------------------------------------------
 
 
-# True if the text is a standard UUID version 4.
-def is_uuid_v4(value: str) -> bool:
-    parsed = UUID(value)
-    return parsed.version == UUID_V4 and str(parsed) == value
+# True if the text is an OTel trace id: 32 lowercase hex characters.
+def is_otel_trace_id(value: str) -> bool:
+    return OTEL_TRACE_ID.match(value) is not None
 
 
 # --- TESTS --------------------------------------------------------------------
 
 
-# Every response carries an X-Trace-Id header that is a valid UUID v4.
+# Every response carries an X-Trace-Id header that is an OTel trace id (32 hex).
 def test_response_carries_a_uuid_v4_trace_id(client):
     response = client.get("/health")
 
-    assert is_uuid_v4(response.headers[TRACE_ID_HEADER])
+    assert is_otel_trace_id(response.headers[TRACE_ID_HEADER])
 
 
 # Two requests in a row get two different trace ids.
@@ -41,6 +40,6 @@ def test_client_supplied_trace_id_is_ignored(client):
 
     assert response.status_code == 200
     trace_id = response.headers[TRACE_ID_HEADER]
-    assert is_uuid_v4(trace_id)
+    assert is_otel_trace_id(trace_id)
     assert trace_id != CLIENT_SUPPLIED_TRACE_ID
     assert response.headers.get_list(TRACE_ID_HEADER) == [trace_id]
