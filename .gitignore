@@ -5,3 +5,15 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .env
+.env.*
+.taskflow/
+node_modules/
+.DS_Store
+
+# Tooling de agentes y del flujo: solo local, te sigue al cambiar de rama
+.claude/
+AGENTS.md
+CLAUDE.md
+Makefile
+docs/
+scripts/
