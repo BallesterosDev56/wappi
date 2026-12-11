@@ -2,6 +2,7 @@ import asyncio
 import logging
 from typing import Any
 
+from api.core.allowlist import is_allowed
 from api.voice.call_events import CallEvent, extract_call_events
 from api.voice.calls_client import KapsoCallError, filter_answer_sdp
 from api.voice.session_contracts import (
@@ -107,7 +108,7 @@ class VoiceCallReceiver:
 
     # Why this call must be refused, or None when it can go ahead.
     async def _refusal_reason(self, event: CallEvent) -> str | None:
-        if not ({event.wa_id, event.bsuid} - {None}) & self._allowed_ids:
+        if not is_allowed([event.wa_id, event.bsuid], self._allowed_ids):
             return NOT_ALLOWED_REASON
         if await self._call_sessions.count_open() > self._max_concurrent_calls:
             return CAPACITY_REASON

@@ -34,6 +34,7 @@ from api.ordering.mcp_gateway.streamable_http_transport import StreamableHttpTra
 from api.routers.health_router import health_router
 from api.routers.kapso_webhook_router import kapso_webhook_router
 from api.routers.link_router import link_router
+from api.routers.voice_local_router import voice_local_router
 from api.services.kapso_webhook_ingestion_service import KapsoWebhookIngestionService
 from api.turns.cleanup import CleanupService
 from api.turns.outbound_sender import OutboundSender
@@ -44,6 +45,7 @@ from api.turns.worker_pool import WorkerPool
 from api.voice.calls_client import KapsoCallsClient
 from api.voice.confirmation import VoiceConfirmationHandler
 from api.voice.launcher import InProcessVoiceSessionLauncher
+from api.voice.local_call import LocalCallService
 from api.voice.media.pipecat_media import PipecatVoiceMedia
 from api.voice.media.webrtc_negotiator import SmallWebRTCNegotiator
 from api.voice.metrics import VoiceMetricsService
@@ -59,6 +61,7 @@ logger = logging.getLogger(__name__)
 
 MCP_ENDPOINT = "https://mcp.rappi.com/mcp"
 STORE_TYPE = "restaurant"
+LOCAL_APP_ENV = "local"
 MAX_TURN_ATTEMPTS = 3
 STALE_CALL_MARGIN_S = 60
 LINKED_OUTCOME = "LINKED"
@@ -372,15 +375,26 @@ def build_application(settings: Settings, *, start_workers: bool = True) -> Fast
     launcher = build_voice_launcher(settings, wiring, build_sender(settings))
     voice_http_client = httpx.AsyncClient()
     voice_receiver = build_voice_receiver(settings, session_factory, launcher, voice_http_client)
+    local_enabled = settings.APP_ENV == LOCAL_APP_ENV and settings.VOICE_LOCAL_ENABLED
+    routers = [health_router, kapso_webhook_router, link_router]
+    if local_enabled:
+        routers.append(voice_local_router)
     app = create_app(
         settings=settings,
-        routers=[health_router, kapso_webhook_router, link_router],
+        routers=routers,
         lifespan=build_lifespan(
             engine, wiring, start_workers, voice_receiver, voice_http_client, launcher
         ),
     )
     app.state.voice_launcher = launcher
     app.state.voice_call_receiver = voice_receiver
+    if local_enabled:
+        app.state.local_call_service = LocalCallService(
+            negotiator=SmallWebRTCNegotiator([]),
+            call_sessions=CallSessionDbService(session_factory),
+            callers=CallerIdentityDbService(session_factory),
+            wa_id=settings.VOICE_LOCAL_WA_ID,
+        )
     # 3. The router reads the service from app.state, so tests can replace it without patching.
     app.state.kapso_webhook_ingestion_service = KapsoWebhookIngestionService(inbound_messages)
     if cipher:

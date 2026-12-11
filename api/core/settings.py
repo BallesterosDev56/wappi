@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from api.core.allowlist import allows_everyone
+from api.core.allowlist import allows_everyone, is_allowed
 
 AppEnvironment = Literal["local", "test"]
 OrderMode = Literal["dry_run", "handoff", "live"]
@@ -122,6 +122,6 @@ class Settings(BaseSettings):
         local_wa_id = (self.VOICE_LOCAL_WA_ID or "").strip()
         if not local_wa_id:
             raise ValueError("VOICE_LOCAL_WA_ID is required when VOICE_LOCAL_ENABLED is true")
-        if local_wa_id not in self.ALLOWED_WA_IDS:
+        if not is_allowed([local_wa_id], self.ALLOWED_WA_IDS):
             raise ValueError("VOICE_LOCAL_WA_ID must be listed in ALLOWED_WA_IDS")
         return self

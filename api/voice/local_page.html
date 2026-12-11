@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>Llamada local</title>
+</head>
+<body>
+  <h1>Llamada local</h1>
+  <button id="call">Llamar</button>
+  <button id="hangup" disabled>Colgar</button>
+  <p id="status">Listo</p>
+  <audio id="remote" autoplay></audio>
+  <script>
+    const OFFER_URL = "/voice/local/offer";
+    const callButton = document.getElementById("call");
+    const hangupButton = document.getElementById("hangup");
+    const statusLine = document.getElementById("status");
+    const remoteAudio = document.getElementById("remote");
+    let peer = null;
+    let micStream = null;
+
+    function setStatus(text) { statusLine.textContent = text; }
+
+    function hangUp() {
+      if (peer) peer.close();
+      if (micStream) micStream.getTracks().forEach((track) => track.stop());
+      peer = null;
+      micStream = null;
+      callButton.disabled = false;
+      hangupButton.disabled = true;
+      setStatus("Colgado");
+    }
+
+    async function waitForIce(connection) {
+      if (connection.iceGatheringState === "complete") return;
+      await new Promise((resolve) => {
+        connection.addEventListener("icegatheringstatechange", () => {
+          if (connection.iceGatheringState === "complete") resolve();
+        });
+      });
+    }
+
+    async function call() {
+      callButton.disabled = true;
+      setStatus("Conectando...");
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        peer = new RTCPeerConnection({ iceServers: [] });
+        micStream.getTracks().forEach((track) => peer.addTrack(track, micStream));
+        peer.ontrack = (event) => { remoteAudio.srcObject = event.streams[0]; };
+        peer.onconnectionstatechange = () => {
+          if (peer && ["failed", "closed", "disconnected"].includes(peer.connectionState)) hangUp();
+        };
+        await peer.setLocalDescription(await peer.createOffer());
+        await waitForIce(peer);
+        const response = await fetch(OFFER_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sdp: peer.localDescription.sdp, type: "offer" }),
+        });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        await peer.setRemoteDescription(await response.json());
+        hangupButton.disabled = false;
+        setStatus("En llamada");
+      } catch (error) {
+        hangUp();
+        setStatus("Error: " + error.message);
+      }
+    }
+
+    callButton.addEventListener("click", call);
+    hangupButton.addEventListener("click", hangUp);
+  </script>
+</body>
+</html>
