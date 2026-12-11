@@ -1,11 +1,13 @@
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 AppEnvironment = Literal["local", "test"]
 OrderMode = Literal["dry_run", "handoff", "live"]
+TtsProvider = Literal["deepgram", "cartesia"]
 LIST_SEPARATOR = ","
+DEFAULT_ICE_SERVERS = ["stun:stun.l.google.com:19302"]
 
 
 # All the API config, read from env vars and checked once at startup so a typo crashes early.
@@ -55,6 +57,18 @@ class Settings(BaseSettings):
     # 12. Parallel workers that drain inbound_messages.
     WORKER_COUNT: int = Field(default=4, ge=1, le=64)
 
+    # 13. Phase 2 voice: speech providers, call limits, ICE servers and the local test call.
+    # 14. VOICE_TTS_VOICE stays empty by default; the TTS factory picks the deepgram voice.
+    DEEPGRAM_API_KEY: SecretStr | None = None
+    CARTESIA_API_KEY: SecretStr | None = None
+    VOICE_TTS_PROVIDER: TtsProvider = "deepgram"
+    VOICE_TTS_VOICE: str = ""
+    VOICE_MAX_CONCURRENT_CALLS: int = Field(default=4, ge=1)
+    VOICE_MAX_CALL_SECONDS: int = Field(default=600, ge=1)
+    VOICE_ICE_SERVERS: list[str] = Field(default_factory=lambda: list(DEFAULT_ICE_SERVERS))
+    VOICE_LOCAL_ENABLED: bool = False
+    VOICE_LOCAL_WA_ID: str | None = None
+
     # Turns "a, b" from the env into {"a", "b"}, dropping blanks; real sets pass through.
     @field_validator("ALLOWED_WA_IDS", mode="before")
     @classmethod
@@ -72,6 +86,8 @@ class Settings(BaseSettings):
         "OPENAI_API_KEY",
         "LANGFUSE_PUBLIC_KEY",
         "LANGFUSE_SECRET_KEY",
+        "DEEPGRAM_API_KEY",
+        "CARTESIA_API_KEY",
         mode="before",
     )
     @classmethod
@@ -81,3 +97,20 @@ class Settings(BaseSettings):
         if isinstance(raw_value, str) and not raw_value.strip():
             return None
         return raw_value
+
+    # Refuses to boot with a half-configured voice setup; messages never include the phone number.
+    @model_validator(mode="after")
+    def check_voice_configuration(self) -> "Settings":
+        # 1. Cartesia has no default voice, so one must be named.
+        if self.VOICE_TTS_PROVIDER == "cartesia" and not self.VOICE_TTS_VOICE.strip():
+            raise ValueError("VOICE_TTS_VOICE is required when VOICE_TTS_PROVIDER is cartesia")
+        if not self.VOICE_LOCAL_ENABLED:
+            return self
+        # 2. The local caller must be set and allowlisted.
+        # 3. APP_ENV=test is fine here: those routes just are not mounted.
+        local_wa_id = (self.VOICE_LOCAL_WA_ID or "").strip()
+        if not local_wa_id:
+            raise ValueError("VOICE_LOCAL_WA_ID is required when VOICE_LOCAL_ENABLED is true")
+        if local_wa_id not in self.ALLOWED_WA_IDS:
+            raise ValueError("VOICE_LOCAL_WA_ID must be listed in ALLOWED_WA_IDS")
+        return self
