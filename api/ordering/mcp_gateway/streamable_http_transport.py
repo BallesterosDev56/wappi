@@ -29,29 +29,29 @@ class StreamableHttpTransport:
                     await session.initialize()
                     result = await session.call_tool(name, arguments)
                     payload = result.model_dump() if hasattr(result, "model_dump") else result
-                    if not isinstance(payload, dict):
-                        raise McpCallError(f"MCP tool {name} returned an invalid response")
-                    if payload.get("isError", payload.get("is_error", False)):
-                        raise McpCallError(f"MCP tool {name} failed: {_result_text(payload)}")
-                    structured = payload.get("structuredContent", payload.get("structured_content"))
-                    if isinstance(structured, dict):
-                        return structured
-                    content = payload.get("content") or []
-                    for item in content:
-                        text = (
-                            item.get("text")
-                            if isinstance(item, dict)
-                            else getattr(item, "text", None)
-                        )
-                        if text:
-                            import json
-                            try:
-                                decoded = json.loads(text)
-                            except (TypeError, ValueError):
-                                continue
-                            if isinstance(decoded, dict):
-                                return decoded
-                    return payload
+                    return _decode_result(name, payload)
+
+
+def _decode_result(name: str, payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise McpCallError(f"MCP tool {name} returned an invalid response")
+    if payload.get("isError") or payload.get("is_error"):
+        raise McpCallError(f"MCP tool {name} failed: {_result_text(payload)}")
+    structured = payload.get("structuredContent", payload.get("structured_content"))
+    if isinstance(structured, dict):
+        return structured
+    content = payload.get("content") or []
+    for item in content:
+        text = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
+        if text:
+            import json
+            try:
+                decoded = json.loads(text)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(decoded, dict):
+                return decoded
+    return payload
 
 
 def _result_text(payload: dict[str, Any]) -> str:

@@ -4,7 +4,7 @@ from typing import Any, Protocol
 
 import httpx
 
-KAPSO_MEDIA_URL = "https://api.kapso.ai/meta/whatsapp/v24.0/{phone_number_id}/{media_id}"
+KAPSO_MEDIA_URL = "https://api.kapso.ai/meta/whatsapp/v24.0/{media_id}"
 GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 REQUEST_TIMEOUT_S = 30.0
 
@@ -37,7 +37,8 @@ class GroqWhisperTranscriber:
         kapso_headers = {"X-API-Key": kapso_key}
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_S) as client:
             metadata_response = await client.get(
-                KAPSO_MEDIA_URL.format(phone_number_id=phone_number_id, media_id=media_id),
+                KAPSO_MEDIA_URL.format(media_id=media_id),
+                params={"phone_number_id": phone_number_id},
                 headers=kapso_headers,
             )
             metadata_response.raise_for_status()

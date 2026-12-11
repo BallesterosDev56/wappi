@@ -191,6 +191,36 @@ def build_sender(settings: Settings) -> OutboundSender | None:
     return OutboundSender(kapso, settings.CARD_IMAGES_ENABLED)
 
 
+def build_prune_checkpoints(checkpointer: AsyncPostgresSaver):
+    """Build a serialized cleanup callback using only saver-managed cursors."""
+    prune_lock = asyncio.Lock()
+
+    async def prune_checkpoints(older_than_s: int) -> int:
+        from langgraph.checkpoint.base.id import UUID as CheckpointUUID
+        from langgraph.checkpoint.base.id import uuid6
+
+        cutoff = uuid6().time - older_than_s * 10_000_000
+        async with prune_lock:
+            async with checkpointer._cursor() as cursor:
+                await cursor.execute(
+                    "SELECT thread_id, max(checkpoint_id) AS checkpoint_id "
+                    "FROM checkpoints GROUP BY thread_id"
+                )
+                rows = await cursor.fetchall()
+            stale = []
+            for row in rows:
+                try:
+                    if CheckpointUUID(row["checkpoint_id"]).time < cutoff:
+                        stale.append(row["thread_id"])
+                except (ValueError, AttributeError):
+                    logger.warning("Skipping checkpoint with invalid UUID6: %s", row)
+            if stale:
+                await checkpointer.aprune(stale, strategy="delete")
+            return len(stale)
+
+    return prune_checkpoints
+
+
 # --- APPLICATION --------------------------------------------------------------
 
 
@@ -244,6 +274,17 @@ class TurnWiring:
         if self.links is None or sender is None:
             logger.warning("Workers not started: set TOKEN_ENCRYPTION_KEY and KAPSO_API_KEY")
             return None
+        missing = []
+        for name in ("OPENAI_API_KEY", "GROQ_API_KEY"):
+            value = getattr(self.settings, name, None)
+            if value is None or not value.get_secret_value().strip():
+                missing.append(name)
+        for name in ("LLM_AGENT_MODEL", "LLM_MOOD_MODEL", "LLM_ALIGN_MODEL", "LLM_CONFIRM_MODEL"):
+            if not str(getattr(self.settings, name, "")).strip():
+                missing.append(name)
+        if missing:
+            logger.error("Workers not started: missing LLM configuration: %s", ", ".join(missing))
+            return None
         settings = self.settings
         graph = build_agent_graph(build_graph_deps(settings, self.intents), checkpointer=checkpointer)
         gateway_for = build_gateway_factory(settings, self.credentials)
@@ -288,35 +329,7 @@ def build_lifespan(engine: AsyncEngine, wiring: TurnWiring, start_workers: bool)
                 pool = wiring.build_pool(checkpointer)
                 if pool:
                     pool.start()
-                prune_lock = asyncio.Lock()
-                async def prune_checkpoints(older_than_s: int) -> int:
-                    # LangGraph checkpoint IDs are UUID6 values, whose timestamp is
-                    # the only activity timestamp in the built-in checkpoint schema.
-                    from langgraph.checkpoint.base.id import UUID as CheckpointUUID
-                    from langgraph.checkpoint.base.id import uuid6
-
-                    cutoff = uuid6().time - older_than_s * 10_000_000
-                    async with prune_lock:
-                        # _cursor() uses the saver-managed connection/pipeline; the raw
-                        # connection would race with worker checkpoint cursors.
-                        async with checkpointer._cursor() as cursor:
-                            await cursor.execute(
-                                "SELECT thread_id, max(checkpoint_id) AS checkpoint_id "
-                                "FROM checkpoints GROUP BY thread_id"
-                            )
-                            rows = await cursor.fetchall()
-                        stale = []
-                        for row in rows:
-                            try:
-                                if CheckpointUUID(row["checkpoint_id"]).time < cutoff:
-                                    stale.append(row["thread_id"])
-                            except (ValueError, AttributeError):
-                                logger.warning("Skipping checkpoint with invalid UUID6: %s", row)
-                        # Release the cursor before aprune; aprune opens its own managed
-                        # cursor while prune_lock serializes this operation with cleanup.
-                        if stale:
-                            await checkpointer.aprune(stale, strategy="delete")
-                        return len(stale)
+                prune_checkpoints = build_prune_checkpoints(checkpointer)
 
                 cleanup = CleanupService(
                     intents=wiring.intents,
