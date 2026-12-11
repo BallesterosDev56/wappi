@@ -18,13 +18,14 @@ class StreamableHttpTransport:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         from mcp import ClientSession
-        from mcp.client.streamable_http import streamable_http_client
+        from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
-        async with streamable_http_client(self.endpoint, headers=self.headers) as streams:
-            read_stream, write_stream, _ = streams
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                result = await session.call_tool(name, arguments)
-                if hasattr(result, "model_dump"):
-                    return result.model_dump()
-                return result
+        async with create_mcp_http_client(headers=self.headers) as http_client:
+            async with streamable_http_client(self.endpoint, http_client=http_client) as streams:
+                read_stream, write_stream, _ = streams
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    result = await session.call_tool(name, arguments)
+                    if hasattr(result, "model_dump"):
+                        return result.model_dump()
+                    return result
