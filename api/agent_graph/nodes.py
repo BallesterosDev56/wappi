@@ -2,6 +2,7 @@ import asyncio
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -49,6 +50,7 @@ from api.ordering.tools import CatalogRefs
 
 MAX_TOOL_CALLS_PER_TURN = 6
 CONTEXT_MAX_AGE_SECONDS = 30 * 60
+RECENT_ORDER_SECONDS = 3 * 60 * 60
 UNKNOWN_ORDER_STATUS = "desconocido"
 NEUTRAL_ADDRESS_LABEL = "Dirección"
 ADDRESS_REPLY_PATTERN = re.compile(r"^addr:(a\d+)$")
@@ -151,6 +153,24 @@ def active_address_id(whoami: dict[str, Any], addresses: dict[str, Any]) -> Any:
     return active.get("id") if active else None
 
 
+# Ids of the orders created less than 3 hours before now, from the history entries.
+def recent_order_ids(orders: list[dict[str, Any]], now: float) -> list[Any]:
+    recent: list[Any] = []
+    for order in orders:
+        created = parse_created_at(order.get("created_at"))
+        if order.get("order_id") is not None and created and now - created <= RECENT_ORDER_SECONDS:
+            recent.append(order["order_id"])
+    return recent
+
+
+# Epoch seconds of an ISO timestamp, or None when it is missing or malformed.
+def parse_created_at(value: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 # Readable status of one get_order_status answer, with no ids or delivery code.
 def order_status_label(answer: dict[str, Any]) -> str:
     body = answer.get("data") or answer
@@ -243,6 +263,7 @@ class AgentNodes:
         update: dict[str, Any] = {}
         # 1. Only reload when there is no context or it is stale, to spare the MCP.
         age = time.time() - user_context.get("loaded_at", 0)
+        history = None
         if not user_context or age > CONTEXT_MAX_AGE_SECONDS:
             gateway = config["configurable"]["gateway"]
             reads = await asyncio.gather(
@@ -254,6 +275,7 @@ class AgentNodes:
                 ),
                 gateway.call("get_order_history", {}),
             )
+            history = reads[4]
             user_context, refs, active = build_user_context(tuple(reads), refs)
             update.update({"user_context": user_context, "catalog_refs": refs})
             # 2. The active address only seeds the slot; an address the user picked wins.
@@ -265,7 +287,8 @@ class AgentNodes:
             update["messages"] = [message]
             update["notice"] = f"El usuario eligió la dirección {label}."
         # 4. Every turn, in-flight orders get their status refreshed; only the label is kept.
-        order_statuses = await self.read_order_statuses(config["configurable"]["gateway"])
+        gateway = config["configurable"]["gateway"]
+        order_statuses = await self.read_order_statuses(gateway, history)
         context = dict(update.get("user_context") or user_context)
         context["order_statuses"] = order_statuses
         update["user_context"] = context
@@ -273,17 +296,17 @@ class AgentNodes:
         goto = "agent" if slots.get("address_id") else "ask_address"
         return Command(update=update, goto=goto)
 
-    # Reads the status label of each in-flight order; ids and delivery codes are never kept.
-    async def read_order_statuses(self, gateway: Any) -> list[str]:
-        # 1. get_active_orders lists the orders placed recently that are still running.
-        active = await gateway.call("get_active_orders", {})
-        order_ids = [order.get("order_id") for order in listed(active, "active_orders")]
-        order_ids = [order_id for order_id in order_ids if order_id is not None]
-        # 2. get_order_status gives the fresh state of each one, read in parallel.
+    # Reads the status label of each order placed in the last 3 hours; ids are never kept.
+    async def read_order_statuses(self, gateway: Any, history: dict[str, Any] | None) -> list[str]:
+        # 1. A reload already fetched the history; otherwise read page 1 again, nothing is stored.
+        history = history or await gateway.call("get_order_history", {})
+        # 2. Only orders from the last 3 hours are worth a status call.
+        order_ids = recent_order_ids(listed(history, "orders"), time.time())
+        # 3. get_order_status gives the fresh state of each one, read in parallel.
         answers = await asyncio.gather(
             *(gateway.call("get_order_status", {"order_id": order_id}) for order_id in order_ids)
         )
-        # 3. Only the readable label goes to the state, nothing that identifies the order.
+        # 4. Only the readable label goes to the state, nothing that identifies the order.
         return [order_status_label(answer) for answer in answers]
 
     # Resolves an "addr:aN" reply to (address id, label, rewritten message), or None.
