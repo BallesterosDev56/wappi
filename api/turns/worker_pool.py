@@ -2,7 +2,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 
-from api.db_services.inbound_message_db_service import ClaimedMessage, InboundMessageDbService
+from api.db_services.inbound_message_db_service import InboundMessageDbService
 
 # --- CONSTANTS ----------------------------------------------------------------
 
@@ -12,24 +12,25 @@ POLL_INTERVAL_S = 0.5
 
 # --- MODELS -------------------------------------------------------------------
 
-TurnHandler = Callable[[ClaimedMessage], Awaitable[None]]
+# One claim-and-run cycle: True when a message was handled, False when the queue was empty.
+RunOnce = Callable[[], Awaitable[bool]]
 
 
 # --- POOL ---------------------------------------------------------------------
 
 
-# A fixed set of asyncio workers that claim messages from Postgres and run a handler on each.
+# A fixed set of asyncio workers that keep calling the turn runner until the queue is dry.
 class WorkerPool:
-    # The handler is injected: the real turn is wired in later, tests pass their own.
+    # The run_once callable is injected (TurnRunner.run_once in the app, anything in tests).
     def __init__(
         self,
         inbound_messages: InboundMessageDbService,
-        handler: TurnHandler,
+        run_once: RunOnce,
         worker_count: int,
         poll_interval_s: float = POLL_INTERVAL_S,
     ) -> None:
         self._inbound_messages = inbound_messages
-        self._handler = handler
+        self._run_once = run_once
         self._worker_count = worker_count
         self._poll_interval_s = poll_interval_s
         self._tasks: list[asyncio.Task[None]] = []
@@ -47,7 +48,7 @@ class WorkerPool:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks = []
 
-    # Loops forever: free stuck messages, claim one, run it, and sleep only when the queue is dry.
+    # Loops forever: free stuck messages, run one turn, and sleep only when the queue is dry.
     async def _run_worker(self) -> None:
         while True:
             try:
@@ -61,18 +62,7 @@ class WorkerPool:
             if not handled:
                 await asyncio.sleep(self._poll_interval_s)
 
-    # Runs one claim cycle and says whether a message was handled.
+    # Frees stuck messages, then lets the turn runner take and run one; says whether it did.
     async def _work_once(self) -> bool:
         await self._inbound_messages.requeue_stale()
-        message = await self._inbound_messages.claim_next()
-        if message is None:
-            return False
-        try:
-            await self._handler(message)
-        except Exception as handler_error:
-            # 1. Keep the error in the row and let the queue decide between retry and failed.
-            logger.exception("Turn failed for message %s", message.id)
-            await self._inbound_messages.mark_failed_attempt(message.id, repr(handler_error))
-            return True
-        await self._inbound_messages.mark_done(message.id)
-        return True
+        return await self._run_once()
